@@ -41,6 +41,18 @@ This launches the **DRS Pro** Qt desktop application with:
 
 **File → Open Video** or use the toolbar. Supported: `.mp4`, `.avi`, `.mov`.
 
+### Dual-camera review (end-on + leg side)
+
+**File → Open Dual Review…** — select end-on video (line/corridor) then leg-side video (height).
+
+1. **Tools → Calibrate Dual Cameras…** — click four stump bases on one frame from each video.
+2. End-on drives OUT/NOT OUT; leg side drives the side elevation diagram (height assist only).
+3. See [DUAL_CAMERA.md](DUAL_CAMERA.md) for mounting, sync, and live dual USB setup.
+
+```powershell
+python main.py --video-end-on end_on.mp4 --video-leg-side leg_side.mp4
+```
+
 ### Legacy OpenCV UI (developers)
 
 ```powershell

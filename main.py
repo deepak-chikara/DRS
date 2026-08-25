@@ -16,6 +16,8 @@ from pathlib import Path
 def main() -> None:
     parser = argparse.ArgumentParser(description="DRS Pro - LBW video review")
     parser.add_argument("--video", "-v", default=None, help="Video file path")
+    parser.add_argument("--video-end-on", default=None, help="End-on video for dual review")
+    parser.add_argument("--video-leg-side", default=None, help="Leg-side video for dual review")
     parser.add_argument("--config", "-c", default=None, help="Config file (default: user profile)")
     parser.add_argument("--live", action="store_true", help="Use USB camera (see config/match.yaml)")
     parser.add_argument("--legacy-opencv", action="store_true", help="Use legacy OpenCV window UI")
@@ -40,7 +42,19 @@ def main() -> None:
     from drs.paths import user_config_path
 
     config = load_user_config()
-    if args.video:
+    if args.video_end_on and args.video_leg_side:
+        end_path = Path(args.video_end_on)
+        leg_path = Path(args.video_leg_side)
+        if not end_path.is_absolute():
+            end_path = root / end_path
+        if not leg_path.is_absolute():
+            leg_path = root / leg_path
+        config.video_path = str(end_path)
+        config.video_path_leg_side = str(leg_path)
+        config.dual_camera_enabled = True
+        config.mode = "file"
+        save_config(config, user_config_path())
+    elif args.video:
         video_path = Path(args.video)
         if not video_path.is_absolute():
             video_path = root / video_path

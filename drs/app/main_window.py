@@ -22,6 +22,8 @@ from drs import __app_name__, __version__
 from drs.app.about_dialog import AboutDialog
 from drs.app.advisory_panel import AdvisoryPanel
 from drs.app.advisory_worker import AdvisoryWorker
+from drs.app.dual_calibrate_dialog import DualCalibrateDialog
+from drs.app.dual_video_widget import DualVideoWidget
 from drs.app.pitch_diagram_widget import PitchDiagramWidget
 from drs.app.playback_worker import PlaybackWorker
 from drs.app.settings_dialog import SettingsDialog
@@ -33,10 +35,11 @@ from drs.grounds import apply_ground_preset, save_ground_preset
 from drs.app.clip_browser_dialog import ClipBrowserDialog
 from drs.app.live_setup_dialog import LiveSetupDialog
 from drs.engine import DRSEngine
+from drs.fusion.calibration import PitchCalibration
 from drs.paths import app_root, bundled_doc_path, user_calibration_dir, user_config_path
 from drs.services.advisory.factory import create_advisory_service
 from drs.services.advisory.models import AdvisoryResult, DeliveryEvidence
-from drs.ui.calibrate_stumps import calibrate_stumps_on_frame, read_calibration_frame, save_pitch_calibration
+from drs.ui.calibrate_stumps import calibrate_stumps_on_frame, read_calibration_frame
 from drs.ui.playback import ViewMode
 
 logger = logging.getLogger("drs.app")
@@ -57,6 +60,7 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
+        self._video_layout = layout
         self._video = VideoWidget()
         self._timeline = TimelineWidget()
         layout.addWidget(self._video, stretch=1)
@@ -95,6 +99,9 @@ class MainWindow(QMainWindow):
         open_act = QAction("&Open Video...", self)
         open_act.triggered.connect(self._open_video)
         file_menu.addAction(open_act)
+        dual_act = QAction("Open &Dual Review...", self)
+        dual_act.triggered.connect(self._open_dual_review)
+        file_menu.addAction(dual_act)
         live_act = QAction("Start &Live Match...", self)
         live_act.triggered.connect(self._start_live)
         file_menu.addAction(live_act)
@@ -122,6 +129,9 @@ class MainWindow(QMainWindow):
         cal_act = QAction("&Calibrate Stumps...", self)
         cal_act.triggered.connect(self._calibrate)
         tools_menu.addAction(cal_act)
+        dual_cal_act = QAction("Calibrate &Dual Cameras...", self)
+        dual_cal_act.triggered.connect(self._calibrate_dual)
+        tools_menu.addAction(dual_cal_act)
         setup_act = QAction("&Setup Wizard...", self)
         setup_act.triggered.connect(self._run_wizard)
         tools_menu.addAction(setup_act)
@@ -179,8 +189,22 @@ class MainWindow(QMainWindow):
             self._worker.stop()
             self._worker = None
 
+    def _swap_video_widget(self) -> None:
+        dual = self.config.dual_camera_enabled
+        if dual and not isinstance(self._video, DualVideoWidget):
+            old = self._video
+            self._video = DualVideoWidget()
+            self._video_layout.replaceWidget(old, self._video)
+            old.deleteLater()
+        elif not dual and not isinstance(self._video, VideoWidget):
+            old = self._video
+            self._video = VideoWidget()
+            self._video_layout.replaceWidget(old, self._video)
+            old.deleteLater()
+
     def _start_worker(self) -> None:
         self._stop_worker()
+        self._swap_video_widget()
         self._engine = DRSEngine(self.config)
         self._worker = PlaybackWorker(self._engine, self)
         self._worker.frame_ready.connect(self._video.show_frame)
@@ -231,6 +255,9 @@ class MainWindow(QMainWindow):
             pixel_points=[(p[0], p[1]) for p in st.trajectory_points],
             frame_h=self._worker._last_frame_h,
             stump_points=self._worker.engine.stump_points,
+            side_profile=list(st.height_profile) if st.height_profile else None,
+            post_pad_profile=list(st.post_pad_profile) if st.post_pad_profile else None,
+            height_hint=st.height_hint,
             animate=True,
         )
 
@@ -238,10 +265,33 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Open video", "", "Video (*.mp4 *.avi *.mov)")
         if not path:
             return
+        self.config.dual_camera_enabled = False
         self._load_video_path(path)
+
+    def _open_dual_review(self) -> None:
+        end_path, _ = QFileDialog.getOpenFileName(
+            self, "End-on video (line)", "", "Video (*.mp4 *.avi *.mov)",
+        )
+        if not end_path:
+            return
+        leg_path, _ = QFileDialog.getOpenFileName(
+            self, "Leg-side video (height)", "", "Video (*.mp4 *.avi *.mov)",
+        )
+        if not leg_path:
+            return
+        self.config.mode = "file"
+        self.config.dual_camera_enabled = True
+        self.config.video_path = end_path
+        self.config.video_path_leg_side = leg_path
+        save_config(self.config, user_config_path())
+        self._start_worker()
+        self._status.showMessage(
+            f"Dual review: {Path(end_path).name} + {Path(leg_path).name}",
+        )
 
     def _load_video_path(self, path: str) -> None:
         self.config.mode = "file"
+        self.config.dual_camera_enabled = False
         self.config.video_path = path
         save_config(self.config, user_config_path())
         self._start_worker()
@@ -254,15 +304,26 @@ class MainWindow(QMainWindow):
         save_ground_preset(self.config)
         self._start_worker()
         self._status.showMessage("Live match — recording started (see status bar)")
-        if MainWindow.needs_setup(self.config):
-            reply = QMessageBox.question(
-                self,
-                "Calibrate stumps",
-                "No calibration for this ground.\n\nCalibrate stumps from the live camera now?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                self._calibrate(from_live=True)
+        if MainWindow.needs_setup(self.config) or MainWindow.needs_dual_setup(self.config):
+            if self.config.dual_camera_enabled:
+                reply = QMessageBox.question(
+                    self,
+                    "Calibrate dual cameras",
+                    "Dual cameras need stump calibration for this ground.\n\n"
+                    "Calibrate end-on + leg-side from live views now?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self._calibrate_dual()
+            else:
+                reply = QMessageBox.question(
+                    self,
+                    "Calibrate stumps",
+                    "No calibration for this ground.\n\nCalibrate stumps from the live camera now?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self._calibrate(from_live=True)
 
     def _play(self) -> None:
         if self._worker:
@@ -335,6 +396,9 @@ class MainWindow(QMainWindow):
             animate = payload.get("animate", False)
             live_ball = payload.get("live_ball")
             live_pixel = payload.get("live_pixel")
+            side_profile = payload.get("side_profile")
+            post_pad_profile = payload.get("post_pad_profile")
+            height_hint = payload.get("height_hint", "")
         else:
             points = list(payload)
             pitch_pt = None
@@ -345,6 +409,9 @@ class MainWindow(QMainWindow):
             animate = False
             live_ball = None
             live_pixel = None
+            side_profile = None
+            post_pad_profile = None
+            height_hint = ""
         if self._worker and not pitch_pt and self._worker.engine.state.pitch_point:
             pitch_pt = self._worker.engine.state.trajectory_pitch_points[-1] if self._worker.engine.state.trajectory_pitch_points else None
         self._diagram.set_trajectory(
@@ -354,6 +421,9 @@ class MainWindow(QMainWindow):
             pixel_points=pixel_pts,
             frame_h=frame_h,
             stump_points=stump_points,
+            side_profile=side_profile,
+            post_pad_profile=post_pad_profile,
+            height_hint=height_hint,
             animate=animate,
             live_ball=live_ball,
             live_pixel=live_pixel,
@@ -415,6 +485,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Save clip", "Nothing in buffer to save.")
 
     def _calibrate(self, *, from_live: bool = False) -> None:
+        # Dual live: prefer dual calibrate so end-on calibrate doesn't wipe leg_side.
+        if self.config.dual_camera_enabled and (
+            from_live or (self._worker and self._worker.engine.is_live)
+        ):
+            self._calibrate_dual()
+            return
+
         frame = None
         if from_live or (self._worker and self._worker.engine.is_live):
             if not self._worker:
@@ -433,16 +510,66 @@ class MainWindow(QMainWindow):
         if frame is None:
             QMessageBox.critical(self, "Calibrate", "Cannot read calibration frame.")
             return
-        cam = calibrate_stumps_on_frame(frame, camera_name="primary")
+        cam_name = "end_on" if self.config.dual_camera_enabled else "primary"
+        cam = calibrate_stumps_on_frame(frame, camera_name=cam_name)
         if cam is None:
             return
         out = user_calibration_dir() / f"{self.config.ground_id}.json"
-        save_pitch_calibration(cam, ground_id=self.config.ground_id, output_path=out)
+        # Preserve existing leg_side calibration when updating end-on only.
+        existing = PitchCalibration.load(out) if out.is_file() else None
+        cameras = dict(existing.cameras) if existing else {}
+        cameras[cam_name] = cam
+        if cam_name == "end_on" and "primary" in cameras:
+            cameras.pop("primary", None)
+        cal = PitchCalibration(
+            ground_id=self.config.ground_id,
+            pitch_length_m=existing.pitch_length_m if existing else 20.12,
+            pitch_width_m=existing.pitch_width_m if existing else 3.05,
+            cameras=cameras,
+        )
+        cal.save(out)
         self.config.calibration_file = str(out)
         save_config(self.config, user_config_path())
         save_ground_preset(self.config)
-        self._engine.set_stump_points(cam.stump_points, from_calibration=True)
+        target = self._worker.engine if self._worker else self._engine
+        target.set_stump_points(cam.stump_points, from_calibration=True)
         QMessageBox.information(self, "Calibration saved", str(out))
+
+    def _calibrate_dual(self) -> None:
+        live_e = live_l = None
+        if self._worker and self._worker.engine.is_live:
+            live_e, live_l = self._worker.engine.capture_live_frames()
+            if live_e is None:
+                QMessageBox.warning(
+                    self,
+                    "Calibrate Dual",
+                    "Cannot read end-on live frame. Check the camera stream.",
+                )
+                return
+            if live_l is None and self.config.dual_camera_enabled:
+                QMessageBox.warning(
+                    self,
+                    "Calibrate Dual",
+                    "Cannot read leg-side live frame.\n\n"
+                    "Check the second phone/stream, then try again.\n"
+                    "Or browse two recorded files in the dialog.",
+                )
+        dlg = DualCalibrateDialog(
+            self.config,
+            self,
+            live_end_on=live_e,
+            live_leg_side=live_l,
+        )
+        if not dlg.exec():
+            return
+        if self._worker and self._worker.engine.is_live:
+            self._worker.engine.reload_calibration()
+            self._status.showMessage("Dual calibration applied — continue live match")
+        else:
+            if self._worker:
+                self._worker.stop()
+                self._worker = None
+            self._start_worker()
 
     def _run_wizard(self) -> None:
         wizard = SetupWizard(self.config, self)
@@ -609,3 +736,19 @@ class MainWindow(QMainWindow):
             return False
         user_cal = user_calibration_dir() / f"{config.ground_id}.json"
         return not user_cal.is_file()
+
+    @staticmethod
+    def needs_dual_setup(config: DRSConfig) -> bool:
+        """True when dual mode is on but leg_side stump calibration is missing."""
+        if not config.dual_camera_enabled:
+            return False
+        path = Path(config.calibration_file) if config.calibration_file else (
+            user_calibration_dir() / f"{config.ground_id}.json"
+        )
+        if not path.is_file():
+            return True
+        cal = PitchCalibration.load(path)
+        if cal is None:
+            return True
+        leg = cal.get_stump_points("leg_side")
+        return leg is None or not leg.is_valid()

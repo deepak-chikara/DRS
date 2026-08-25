@@ -23,6 +23,9 @@ class CameraConfig:
 class DRSConfig:
     mode: str = "file"
     video_path: str = "lbw.mp4"
+    video_path_leg_side: str = ""
+    dual_camera_enabled: bool = False
+    sync_max_diff_ms: int = 33
     session_log_dir: str = "sessions"
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
     detection_mode: str = "color"
@@ -103,8 +106,28 @@ def load_config(path: str | Path) -> DRSConfig:
     if not Path(video).is_absolute():
         video = str((base_dir / video).resolve())
 
+    dual = data.get("dual_camera", {})
+    dual_enabled = bool(dual.get("enabled", False))
+    video_leg = dual.get("leg_side_video", data.get("video_leg_side", ""))
+    if video_leg and not Path(video_leg).is_absolute():
+        video_leg = str((base_dir / video_leg).resolve())
+    sync_ms = int(dual.get("sync_max_diff_ms", 33))
+
     if mode == "file" or "primary" not in cameras:
         cameras["primary"] = CameraConfig("primary", "file", video, True)
+    if dual_enabled and mode == "live":
+        for role, key in (("end_on", "end_on"), ("leg_side", "leg_side")):
+            if key in (data.get("cameras") or {}):
+                cam = data["cameras"][key]
+                source = cam.get("source", "")
+                if cam.get("type") == "usb":
+                    source = int(source)
+                cameras[role] = CameraConfig(
+                    name=cam.get("name", role),
+                    type=cam.get("type", "usb"),
+                    source=source,
+                    enabled=cam.get("enabled", True),
+                )
 
     ground_id = data.get("ground_id", "default")
     calibration_file = data.get("calibration_file", "")
@@ -129,6 +152,9 @@ def load_config(path: str | Path) -> DRSConfig:
     return DRSConfig(
         mode=mode,
         video_path=video,
+        video_path_leg_side=video_leg or "",
+        dual_camera_enabled=dual_enabled,
+        sync_max_diff_ms=sync_ms,
         session_log_dir=data.get("session", {}).get("log_dir", "sessions"),
         cameras=cameras,
         detection_mode=detection_mode,
@@ -183,6 +209,11 @@ def save_config(config: DRSConfig, path: str | Path) -> None:
     data = dict(config.raw) if config.raw else {}
     data["mode"] = config.mode
     data["video"] = config.video_path
+    data.setdefault("dual_camera", {})
+    data["dual_camera"]["enabled"] = config.dual_camera_enabled
+    if config.video_path_leg_side:
+        data["dual_camera"]["leg_side_video"] = config.video_path_leg_side
+    data["dual_camera"]["sync_max_diff_ms"] = config.sync_max_diff_ms
     data["ground_id"] = config.ground_id
     data["calibration_file"] = config.calibration_file
     data.setdefault("detection", {})["mode"] = config.detection_mode
@@ -234,6 +265,15 @@ def save_config(config: DRSConfig, path: str | Path) -> None:
     data["ai"]["live_interval_seconds"] = config.ai_live_interval_seconds
     data["ai"]["skip_if_cv_confident"] = config.ai_skip_if_cv_confident
     data["ai"]["cv_confidence_skip_threshold"] = config.ai_cv_confidence_skip_threshold
+    if config.cameras:
+        data["cameras"] = {}
+        for key, cam in config.cameras.items():
+            data["cameras"][key] = {
+                "name": cam.name,
+                "type": cam.type,
+                "source": cam.source,
+                "enabled": cam.enabled,
+            }
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)

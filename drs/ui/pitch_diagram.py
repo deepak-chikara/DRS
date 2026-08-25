@@ -384,6 +384,8 @@ def render_side_diagram(
     impact: tuple[float, float] | None = None,
     source_point_count: int | None = None,
     live_active: bool = False,
+    post_pad_profile: list[tuple[float, float]] | None = None,
+    height_hint: str = "",
 ) -> np.ndarray:
     """Render side elevation (length vs height) with stumps at each end."""
     img = np.zeros((height, width, 3), dtype=np.uint8)
@@ -441,6 +443,17 @@ def render_side_diagram(
         last = path[min(draw_count - 1, len(path) - 1)]
         cv2.circle(img, (length_to_x(last[0]), height_to_y(last[1])), 6, (0, 0, 255), -1)
 
+    if post_pad_profile and len(post_pad_profile) >= 2:
+        pad_pts = np.array(
+            [(length_to_x(p[0]), height_to_y(p[1])) for p in post_pad_profile],
+            dtype=np.int32,
+        )
+        for i in range(len(pad_pts) - 1):
+            cv2.line(img, tuple(pad_pts[i]), tuple(pad_pts[i + 1]), (0, 165, 255), 1, cv2.LINE_AA)
+
+    if height_hint:
+        cv2.putText(img, height_hint[:48], (8, height - 28), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (0, 200, 255), 1)
+
     bounce_side = _side_event_height(pitch_bounce, side_profile)
     if bounce_side is not None:
         cv2.circle(
@@ -486,6 +499,9 @@ def render_combined_diagram(
     live_ball: tuple[float, float] | None = None,
     live_pixel: tuple[float, float] | None = None,
     stump_points: StumpPoints | None = None,
+    side_profile: list[tuple[float, float]] | None = None,
+    post_pad_profile: list[tuple[float, float]] | None = None,
+    height_hint: str = "",
 ) -> np.ndarray:
     """Render top-down and side elevation panels side by side."""
     display_pts, display_px = _append_live_point(pitch_points, pixel_points, live_ball, live_pixel)
@@ -499,7 +515,7 @@ def render_combined_diagram(
         impact=impact,
         live_ball=live_ball,
     )
-    side_profile = build_side_profile(
+    side_profile = side_profile or build_side_profile(
         display_pts,
         display_px or [],
         frame_h,
@@ -514,6 +530,8 @@ def render_combined_diagram(
         impact=impact,
         source_point_count=len(display_pts),
         live_active=live_active,
+        post_pad_profile=post_pad_profile,
+        height_hint=height_hint,
     )
     if front.shape[0] != side.shape[0]:
         side = cv2.resize(side, (side.shape[1], front.shape[0]))

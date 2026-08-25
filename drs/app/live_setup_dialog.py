@@ -43,10 +43,10 @@ class LiveSetupDialog(QDialog):
 
         self._camera_type = QComboBox()
         self._camera_type.addItems(["USB webcam", "RTSP / IP camera"])
-        primary = config.cameras.get("primary")
+        primary = config.cameras.get("end_on") or config.cameras.get("primary")
         if primary and primary.type == "rtsp":
             self._camera_type.setCurrentIndex(1)
-        form.addRow("Camera type", self._camera_type)
+        form.addRow("End-on camera type", self._camera_type)
 
         self._source = QLineEdit()
         if primary:
@@ -54,7 +54,35 @@ class LiveSetupDialog(QDialog):
         else:
             self._source.setText("0")
         self._source.setPlaceholderText("0 for first USB camera, or rtsp://...")
-        form.addRow("Camera source", self._source)
+        form.addRow("End-on camera source", self._source)
+
+        self._dual = QCheckBox("Enable dual cameras (end-on + leg side)")
+        self._dual.setChecked(config.dual_camera_enabled)
+        self._dual.toggled.connect(self._on_dual_toggled)
+        form.addRow(self._dual)
+
+        self._leg_type = QComboBox()
+        self._leg_type.addItems(["USB webcam", "RTSP / IP camera"])
+        leg = config.cameras.get("leg_side") or config.cameras.get("secondary")
+        if leg and leg.type == "rtsp":
+            self._leg_type.setCurrentIndex(1)
+        form.addRow("Leg-side camera type", self._leg_type)
+
+        self._leg_source = QLineEdit()
+        if leg:
+            self._leg_source.setText(str(leg.source))
+        else:
+            self._leg_source.setText("1")
+        self._leg_source.setPlaceholderText("1 for second USB, or rtsp://...")
+        form.addRow("Leg-side camera source", self._leg_source)
+
+        self._sync_ms = QSpinBox()
+        self._sync_ms.setRange(10, 200)
+        default_sync = config.sync_max_diff_ms
+        if config.dual_camera_enabled and default_sync < 80:
+            default_sync = 80
+        self._sync_ms.setValue(default_sync)
+        form.addRow("Sync tolerance (ms)", self._sync_ms)
 
         self._detection = QComboBox()
         self._detection.addItems(["hybrid", "color", "yolo"])
@@ -94,8 +122,8 @@ class LiveSetupDialog(QDialog):
         form.addRow("DRS clip post-roll (s)", self._post_roll)
 
         hint = QLabel(
-            "After starting live match, use Tools → Calibrate Stumps to click stump bases "
-            "on the current camera frame."
+            "End-on camera drives line/corridor verdict. Leg-side camera drives height on the side diagram.\n"
+            "After starting, use Tools → Calibrate Dual Cameras for both views."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #666;")
@@ -111,6 +139,14 @@ class LiveSetupDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(hint)
         layout.addWidget(buttons)
+        self._on_dual_toggled(self._dual.isChecked())
+
+    def _on_dual_toggled(self, enabled: bool) -> None:
+        self._leg_type.setEnabled(enabled)
+        self._leg_source.setEnabled(enabled)
+        self._sync_ms.setEnabled(enabled)
+        if enabled and self._sync_ms.value() < 80:
+            self._sync_ms.setValue(80)
 
     def _apply(self) -> None:
         ground = self._ground.currentText().strip() or "default"
@@ -132,9 +168,29 @@ class LiveSetupDialog(QDialog):
 
         from drs.config import CameraConfig
 
-        self.config.cameras = {
-            "primary": CameraConfig("primary", cam_type, source, True),
-        }
+        dual = self._dual.isChecked()
+        self.config.dual_camera_enabled = dual
+        self.config.sync_max_diff_ms = self._sync_ms.value()
+
+        if dual:
+            leg_rtsp = self._leg_type.currentIndex() == 1
+            leg_text = self._leg_source.text().strip()
+            if leg_rtsp:
+                leg_source: str | int = leg_text
+            else:
+                try:
+                    leg_source = int(leg_text or "1")
+                except ValueError:
+                    leg_source = 1
+            leg_type = "rtsp" if leg_rtsp else "usb"
+            self.config.cameras = {
+                "end_on": CameraConfig("end_on", cam_type, source, True),
+                "leg_side": CameraConfig("leg_side", leg_type, leg_source, True),
+            }
+        else:
+            self.config.cameras = {
+                "primary": CameraConfig("primary", cam_type, source, True),
+            }
         self.config.detection_mode = self._detection.currentText()
         self.config.detection_scale = self._scale.value()
         self.config.ring_buffer_seconds = self._buffer.value()

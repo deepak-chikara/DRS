@@ -18,10 +18,10 @@ class AboutDialog(QDialog):
         layout.addWidget(QLabel(
             "LBW decision review assist for club cricket.<br><br>"
             "<b>What DRS Pro checks:</b> ball position on the pad relative to the "
-            "stump corridor (off-stump to leg-stump lines) from your single camera view.<br><br>"
-            "<b>What it does NOT check:</b> ball height above the stumps, bat before pad, "
-            "pitching outside off, snick, or deflections. Side elevation is a height hint only — "
-            "not an automatic verdict.<br><br>"
+            "stump corridor (off-stump to leg-stump lines). With dual cameras, line comes "
+            "from the end-on view; leg-side camera improves height assist on the side diagram.<br><br>"
+            "<b>What it does NOT check:</b> bat before pad, pitching outside off, snick, "
+            "or deflections. Height and post-pad path are assist only — not automatic OUT.<br><br>"
             "<b>Disclaimer:</b> Line assist for club review — not an official umpire decision "
             "and not broadcast Hawk-Eye."
         ))

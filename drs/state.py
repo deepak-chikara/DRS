@@ -33,6 +33,10 @@ class DRSState:
     delivery_count: int = 0
     trajectory_points: list[tuple[float, float]] = field(default_factory=list)
     trajectory_pitch_points: list[tuple[float, float]] = field(default_factory=list)
+    trajectory_leg_points: list[tuple[float, float]] = field(default_factory=list)
+    height_profile: list[tuple[float, float]] = field(default_factory=list)
+    post_pad_profile: list[tuple[float, float]] = field(default_factory=list)
+    height_hint: str = ""
     verdict: str = ""
     verdict_reason: str = ""
     confidence_overall: float = 0.0
@@ -69,3 +73,7 @@ class DRSState:
         self.ai_pending = False
         self.trajectory_points.clear()
         self.trajectory_pitch_points.clear()
+        self.trajectory_leg_points.clear()
+        self.height_profile.clear()
+        self.post_pad_profile.clear()
+        self.height_hint = ""
