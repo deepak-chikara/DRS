@@ -8,16 +8,15 @@ Decision Review System for club cricket. Review recorded match footage or live c
 
 ### Requirements
 - Windows 10/11
-- Python 3.10 or newer
+- Python 3.11 or 3.12 for developer installs
 - A cricket video file (`.mp4`) or USB webcam
 
 ### Install
 
 ```powershell
 cd DRS
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
+.\tools\setup_windows.ps1
+.\.venv\Scripts\Activate.ps1
 ```
 
 Place your video in the `DRS` folder (e.g. `lbw.mp4`) or pass the path with `--video`.
@@ -284,7 +283,8 @@ DRS **assists** review; it does not make automatic ICC umpire decisions.
 | No OUT/NOT OUT shown | Pause on pad frame; calibrate stumps; tune ball/batsman |
 | No ball detected | Tune `ball.hsv` in config |
 | No batsman detected | Run `python batsman.py` and update config |
-| `ModuleNotFoundError` | Run `pip install -r requirements.txt` |
+| `ModuleNotFoundError` | Run `.\tools\setup_windows.ps1` and activate `.\.venv\Scripts\Activate.ps1` |
+| `numpy` tries to build from source | Use Python 3.11 or 3.12; Python 3.14 is not supported by this pinned dependency set |
 | Camera not found | Try `source: 0`, `1`, or `2` in `config/match.yaml` |
 
 ---

@@ -7,6 +7,7 @@ DRS Pro helps umpires and clubs review deliveries with stump corridor overlays, 
 ## System requirements
 
 - Windows 10 or 11 (64-bit)
+- Python 3.11 or 3.12 for developer installs
 - 8 GB RAM minimum (16 GB recommended for live camera + YOLO)
 - 1920×1080 display recommended
 - ~500 MB disk space after install
@@ -23,12 +24,12 @@ User data is stored in `%LOCALAPPDATA%\DRS` (settings, calibration, clips, logs)
 
 ```powershell
 cd DRS
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-pip install -r requirements-dev.txt
+.\tools\setup_windows.ps1 -Dev
+.\.venv\Scripts\Activate.ps1
 python main.py
 ```
+
+If setup reports an unsupported Python version, install Python 3.11 or 3.12 and rerun it.
 
 ## Build installer
 
