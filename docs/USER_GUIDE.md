@@ -40,6 +40,18 @@ This launches the **DRS Pro** Qt desktop application with:
 
 **File → Open Video** or use the toolbar. Supported: `.mp4`, `.avi`, `.mov`.
 
+### Dual-camera review (end-on + leg side)
+
+**File → Open Dual Review…** — select end-on video (line/corridor) then leg-side video (height).
+
+1. **Tools → Calibrate Dual Cameras…** — click four stump bases on one frame from each video.
+2. End-on drives OUT/NOT OUT; leg side drives the side elevation diagram (height assist only).
+3. See [DUAL_CAMERA.md](DUAL_CAMERA.md) for mounting, sync, and live dual USB setup.
+
+```powershell
+python main.py --video-end-on end_on.mp4 --video-leg-side leg_side.mp4
+```
+
 ### Legacy OpenCV UI (developers)
 
 ```powershell
@@ -54,26 +66,18 @@ python main.py --video lbw-2.mp4
 
 (Opens Qt app; set video in File → Open if not auto-loaded.)
 
-## 2b. Quick start — recorded video (legacy)
-
-```powershell
-python main.py
-```
-
-Or specify a video:
-
-```powershell
-python main.py --video lbw-2.mp4
-```
-
 ### How it works
 1. Video plays with **stump lines**, **ball tracking**, and **batsman detection** on every frame.
 2. Yellow perspective lines = stump corridor (off-stump to off-stump, leg-stump to leg-stump). Lines stay **fixed** once set — they do not move when the batsman moves.
-3. When the ball hits the pad inside the corridor, DRS shows **OUT**; outside = **NOT OUT**; uncertain = **REVIEW**.
+3. When the ball hits the pad inside the corridor, DRS shows **OUT**; outside = **NOT OUT**; uncertain = **REVIEW**. A large verdict banner appears on the video panel.
 4. Press **Space** to pause and step frame-by-frame with **J/K** or **A/D**.
 5. Press **R** to restart the video and reset the delivery state.
 
-**Important:** OUT/NOT OUT is an **assist** for club review — not an official umpire decision.
+**Important:** OUT/NOT OUT is **line assist** for club review — not height, bat-pad, or snick. See Help → About.
+
+### Live match (no YAML editing)
+
+**File → Start Live Match** opens a setup dialog: ground ID, USB/RTSP camera, detection mode, buffer, and clip settings. After starting, use **Tools → Calibrate Stumps** on the live camera frame.
 
 ### Calibrate stump lines (do once per ground)
 
@@ -337,4 +341,67 @@ detection:
   mode: hybrid
 ```
 
-**Requirements:** `opencv-python`, `numpy`, `cvzone`, `pyyaml`. Optional: `ultralytics` for live hybrid mode.
+**Requirements:** `opencv-python`, `numpy`, `cvzone`, `pyyaml`, `httpx`. Optional: `ultralytics` for live hybrid mode; Ollama for AI advisory.
+
+---
+
+## 13. AI Advisory (Ollama)
+
+DRS Pro includes an optional **AI Review** panel that uses a local [Ollama](https://ollama.com) model to explain decisions, score evidence quality, and resolve ambiguous REVIEW cases.
+
+### Setup Ollama
+
+1. Install Ollama from https://ollama.com
+2. Pull a model (recommended for speed and JSON output):
+
+```powershell
+ollama pull llama3.2
+```
+
+3. Ensure Ollama is running (`ollama serve` starts automatically on Windows).
+
+### Enable in DRS
+
+1. In the app: **Tools → Settings** (or **Tools → AI Settings**)
+2. Check **Enable AI Review panel and Ollama advisory**
+3. Set model to `llama3.2` (or your pulled model)
+4. Click **Test Ollama** — should say Connected
+5. Click **Save**
+
+Alternatively edit `%LOCALAPPDATA%\DRS\settings.yaml`:
+
+```yaml
+ai:
+  enabled: true
+  provider: ollama
+  min_confidence_auto: 0.72
+  resolve_review: true
+  ollama:
+    base_url: "http://127.0.0.1:11434"
+    model: "llama3.2"
+    timeout_seconds: 25
+    temperature: 0.1
+```
+
+Restart DRS Pro. The **AI Review** dock shows Ollama connection status.
+
+### How it works
+
+- **Computer vision** remains primary: ball detection and stump corridor geometry produce OUT / NOT OUT / REVIEW.
+- **Confidence scoring** downgrades weak OUT/NOT OUT calls to REVIEW when tracking or calibration is poor.
+- **AI advisory** runs asynchronously (never blocks video playback). It receives structured delivery evidence and returns a recommended verdict with reasoning.
+- AI may resolve **REVIEW → OUT/NOT OUT** when confidence is high; it **cannot silently override** a confident CV OUT/NOT OUT that it disagrees with.
+
+### File and live mode
+
+- **Tools → Analyze Delivery with AI** runs Ollama on the **current frame/delivery** (does not enable AI by itself).
+- **Automatic:** When AI is enabled, analysis also runs when OUT/NOT OUT/REVIEW is issued during playback.
+- **Live mode:** Press **DRS Call** (F9); when the clip is saved, AI review runs on that delivery.
+
+### Alternative free models
+
+```powershell
+ollama pull qwen2.5:3b
+```
+
+Set `ai.ollama.model: "qwen2.5:3b"` in settings.

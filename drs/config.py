@@ -23,6 +23,9 @@ class CameraConfig:
 class DRSConfig:
     mode: str = "file"
     video_path: str = "lbw.mp4"
+    video_path_leg_side: str = ""
+    dual_camera_enabled: bool = False
+    sync_max_diff_ms: int = 33
     session_log_dir: str = "sessions"
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
     detection_mode: str = "color"
@@ -55,6 +58,18 @@ class DRSConfig:
     clip_pre_roll_seconds: float = 12.0
     clip_post_roll_seconds: float = 8.0
     diagram_enabled: bool = True
+    ai_enabled: bool = False
+    ai_provider: str = "ollama"
+    ai_min_confidence_auto: float = 0.72
+    ai_resolve_review: bool = True
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "llama3.2"
+    ollama_timeout_seconds: float = 25.0
+    ollama_temperature: float = 0.1
+    ai_live_enabled: bool = True
+    ai_live_interval_seconds: float = 2.0
+    ai_skip_if_cv_confident: bool = True
+    ai_cv_confidence_skip_threshold: float = 0.80
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -91,8 +106,28 @@ def load_config(path: str | Path) -> DRSConfig:
     if not Path(video).is_absolute():
         video = str((base_dir / video).resolve())
 
+    dual = data.get("dual_camera", {})
+    dual_enabled = bool(dual.get("enabled", False))
+    video_leg = dual.get("leg_side_video", data.get("video_leg_side", ""))
+    if video_leg and not Path(video_leg).is_absolute():
+        video_leg = str((base_dir / video_leg).resolve())
+    sync_ms = int(dual.get("sync_max_diff_ms", 33))
+
     if mode == "file" or "primary" not in cameras:
         cameras["primary"] = CameraConfig("primary", "file", video, True)
+    if dual_enabled and mode == "live":
+        for role, key in (("end_on", "end_on"), ("leg_side", "leg_side")):
+            if key in (data.get("cameras") or {}):
+                cam = data["cameras"][key]
+                source = cam.get("source", "")
+                if cam.get("type") == "usb":
+                    source = int(source)
+                cameras[role] = CameraConfig(
+                    name=cam.get("name", role),
+                    type=cam.get("type", "usb"),
+                    source=source,
+                    enabled=cam.get("enabled", True),
+                )
 
     ground_id = data.get("ground_id", "default")
     calibration_file = data.get("calibration_file", "")
@@ -117,6 +152,9 @@ def load_config(path: str | Path) -> DRSConfig:
     return DRSConfig(
         mode=mode,
         video_path=video,
+        video_path_leg_side=video_leg or "",
+        dual_camera_enabled=dual_enabled,
+        sync_max_diff_ms=sync_ms,
         session_log_dir=data.get("session", {}).get("log_dir", "sessions"),
         cameras=cameras,
         detection_mode=detection_mode,
@@ -147,6 +185,20 @@ def load_config(path: str | Path) -> DRSConfig:
         clip_pre_roll_seconds=float(data.get("clip", {}).get("pre_roll_seconds", 12)),
         clip_post_roll_seconds=float(data.get("clip", {}).get("post_roll_seconds", 8)),
         diagram_enabled=data.get("diagram", {}).get("enabled", True),
+        ai_enabled=data.get("ai", {}).get("enabled", False),
+        ai_provider=data.get("ai", {}).get("provider", "ollama"),
+        ai_min_confidence_auto=float(data.get("ai", {}).get("min_confidence_auto", 0.72)),
+        ai_resolve_review=data.get("ai", {}).get("resolve_review", True),
+        ollama_base_url=data.get("ai", {}).get("ollama", {}).get("base_url", "http://127.0.0.1:11434"),
+        ollama_model=data.get("ai", {}).get("ollama", {}).get("model", "llama3.2"),
+        ollama_timeout_seconds=float(data.get("ai", {}).get("ollama", {}).get("timeout_seconds", 25)),
+        ollama_temperature=float(data.get("ai", {}).get("ollama", {}).get("temperature", 0.1)),
+        ai_live_enabled=data.get("ai", {}).get("live_enabled", True),
+        ai_live_interval_seconds=float(data.get("ai", {}).get("live_interval_seconds", 2.0)),
+        ai_skip_if_cv_confident=data.get("ai", {}).get("skip_if_cv_confident", True),
+        ai_cv_confidence_skip_threshold=float(
+            data.get("ai", {}).get("cv_confidence_skip_threshold", 0.80)
+        ),
         raw=data,
     )
 
@@ -157,6 +209,11 @@ def save_config(config: DRSConfig, path: str | Path) -> None:
     data = dict(config.raw) if config.raw else {}
     data["mode"] = config.mode
     data["video"] = config.video_path
+    data.setdefault("dual_camera", {})
+    data["dual_camera"]["enabled"] = config.dual_camera_enabled
+    if config.video_path_leg_side:
+        data["dual_camera"]["leg_side_video"] = config.video_path_leg_side
+    data["dual_camera"]["sync_max_diff_ms"] = config.sync_max_diff_ms
     data["ground_id"] = config.ground_id
     data["calibration_file"] = config.calibration_file
     data.setdefault("detection", {})["mode"] = config.detection_mode
@@ -190,6 +247,33 @@ def save_config(config: DRSConfig, path: str | Path) -> None:
         "post_roll_seconds": config.clip_post_roll_seconds,
     })
     data.setdefault("diagram", {})["enabled"] = config.diagram_enabled
+    data.setdefault("ai", {})
+    data["ai"].update({
+        "enabled": config.ai_enabled,
+        "provider": config.ai_provider,
+        "min_confidence_auto": config.ai_min_confidence_auto,
+        "resolve_review": config.ai_resolve_review,
+    })
+    data["ai"].setdefault("ollama", {})
+    data["ai"]["ollama"].update({
+        "base_url": config.ollama_base_url,
+        "model": config.ollama_model,
+        "timeout_seconds": config.ollama_timeout_seconds,
+        "temperature": config.ollama_temperature,
+    })
+    data["ai"]["live_enabled"] = config.ai_live_enabled
+    data["ai"]["live_interval_seconds"] = config.ai_live_interval_seconds
+    data["ai"]["skip_if_cv_confident"] = config.ai_skip_if_cv_confident
+    data["ai"]["cv_confidence_skip_threshold"] = config.ai_cv_confidence_skip_threshold
+    if config.cameras:
+        data["cameras"] = {}
+        for key, cam in config.cameras.items():
+            data["cameras"][key] = {
+                "name": cam.name,
+                "type": cam.type,
+                "source": cam.source,
+                "enabled": cam.enabled,
+            }
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
@@ -197,10 +281,12 @@ def save_config(config: DRSConfig, path: str | Path) -> None:
 
 def load_user_config() -> DRSConfig:
     """Load config from user profile, falling back to bundled default."""
+    from drs.grounds import apply_ground_preset
     from drs.paths import ensure_user_config
 
     path = ensure_user_config()
     cfg = load_config(path)
+    apply_ground_preset(cfg, cfg.ground_id)
     cfg.session_log_dir = str(user_sessions_dir())
     if cfg.calibration_file:
         cal = Path(cfg.calibration_file)

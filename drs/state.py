@@ -33,8 +33,16 @@ class DRSState:
     delivery_count: int = 0
     trajectory_points: list[tuple[float, float]] = field(default_factory=list)
     trajectory_pitch_points: list[tuple[float, float]] = field(default_factory=list)
+    trajectory_leg_points: list[tuple[float, float]] = field(default_factory=list)
+    height_profile: list[tuple[float, float]] = field(default_factory=list)
+    post_pad_profile: list[tuple[float, float]] = field(default_factory=list)
+    height_hint: str = ""
     verdict: str = ""
     verdict_reason: str = ""
+    confidence_overall: float = 0.0
+    ai_verdict: str = ""
+    ai_summary: str = ""
+    ai_pending: bool = False
 
     def update_ball_prev(self) -> None:
         b = self.ball
@@ -59,5 +67,13 @@ class DRSState:
         self.bat_leg = 10000
         self.verdict = ""
         self.verdict_reason = ""
+        self.confidence_overall = 0.0
+        self.ai_verdict = ""
+        self.ai_summary = ""
+        self.ai_pending = False
         self.trajectory_points.clear()
         self.trajectory_pitch_points.clear()
+        self.trajectory_leg_points.clear()
+        self.height_profile.clear()
+        self.post_pad_profile.clear()
+        self.height_hint = ""

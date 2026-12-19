@@ -2,6 +2,10 @@
 
 mode: live
 
+dual_camera:
+  enabled: false
+  sync_max_diff_ms: 33
+
 session:
   ground_name: "Riverside CC"
   calibration_file: "config/calibration/riverside.json"
@@ -9,6 +13,16 @@ session:
   review_delay_seconds: 7
 
 cameras:
+  end_on:
+    name: end_on
+    type: usb
+    source: 0
+    enabled: true
+  leg_side:
+    name: leg_side
+    type: usb
+    source: 1
+    enabled: true
   primary:
     name: leg_side
     type: rtsp
@@ -18,7 +32,7 @@ cameras:
     name: straight_side
     type: usb
     source: 1
-    enabled: true
+    enabled: false
 
 detection:
   mode: hybrid

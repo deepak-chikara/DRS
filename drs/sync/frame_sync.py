@@ -29,12 +29,18 @@ class FrameSynchronizer:
         self._secondary_buffer.append(packet)
 
     def sync(self, primary: FramePacket, secondary: FramePacket | None) -> SyncedFrames:
-        if secondary is None or not self._secondary_buffer:
+        """Pair frames for display. Always return best secondary when available;
+        ``synced`` is False when delta exceeds tolerance (height fusion should skip).
+        """
+        if secondary is not None:
+            self.add_secondary(secondary)
+
+        if not self._secondary_buffer:
             return SyncedFrames(
                 primary=primary,
                 secondary=None,
                 sync_delta_ms=None,
-                synced=secondary is None,
+                synced=False,
             )
 
         best: FramePacket | None = None
@@ -62,9 +68,10 @@ class FrameSynchronizer:
             synced = best_delta <= self.max_diff_ms
             sync_ms = best_delta
 
+        # Keep secondary for split-screen even when out of sync; callers gate fusion on synced.
         return SyncedFrames(
             primary=primary,
-            secondary=best if synced else None,
+            secondary=best,
             sync_delta_ms=sync_ms,
             synced=synced,
         )

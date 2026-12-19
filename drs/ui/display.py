@@ -29,8 +29,13 @@ def draw_overlays(
     state: DRSState,
     config: DRSConfig,
     stump_points: StumpPoints | None = None,
+    *,
+    role: str = "end_on",
 ) -> np.ndarray:
-    """Draw stump corridor, detection overlays, and verdict on a single result view."""
+    """Draw stump corridor, detection overlays, and verdict on a single result view.
+
+    role=\"leg_side\" skips end-on pitch/impact/verdict markers (wrong pixel space).
+    """
     out = img.copy()
     if stump_points is not None and stump_points.is_valid():
         out = draw_stump_corridor(out, stump_points, fill=True)
@@ -43,16 +48,22 @@ def draw_overlays(
         if cv2.contourArea(cnt) > config.batsman_area_min:
             cv2.drawContours(out, cnt, -1, (0, 0, 255), 2)
 
-    if state.pitch_point is not None:
-        cv2.circle(out, state.pitch_point, 8, (255, 0, 0), -1)
-        cv2.putText(out, "Pitch", state.pitch_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+    if role != "leg_side":
+        if state.pitch_point is not None:
+            cv2.circle(out, state.pitch_point, 8, (255, 0, 0), -1)
+            cv2.putText(out, "Pitch", state.pitch_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
 
-    if state.impact_point is not None:
-        cv2.circle(out, state.impact_point, 10, (0, 0, 255), -1)
-        cv2.putText(out, "Impact", state.impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+        if state.impact_point is not None:
+            cv2.circle(out, state.impact_point, 10, (0, 0, 255), -1)
+            cv2.putText(out, "Impact", state.impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
     if result.ball_x != 0 or result.ball_y != 0:
         cv2.circle(out, (result.ball_x, result.ball_y), 6, (0, 255, 255), -1)
+
+    if role == "leg_side":
+        if state.height_hint:
+            cv2.putText(out, state.height_hint[:50], (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
+        return out
 
     if state.last_motion_class != "Motion":
         cv2.putText(out, state.last_motion_class, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2)

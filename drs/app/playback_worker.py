@@ -20,6 +20,7 @@ class PlaybackWorker(QThread):
     recording_status = Signal(float, str)
     trajectory_updated = Signal(object)
     drs_clip_ready = Signal(str)
+    delivery_evidence_ready = Signal(object)
 
     def __init__(self, engine: DRSEngine, parent=None):
         super().__init__(parent)
@@ -35,6 +36,10 @@ class PlaybackWorker(QThread):
         self._last_trajectory_len = 0
         self._last_processed_pos = -1
         self._frames_seen = 0
+        self._last_ai_emit_time = 0.0
+        self._last_ai_traj_count = 0
+        self._ai_bootstrapped = False
+        self._ai_pending_since = 0.0
 
     def stop(self) -> None:
         self._running = False
@@ -72,6 +77,28 @@ class PlaybackWorker(QThread):
     def drs_call(self) -> None:
         self._set_command("drs_call")
 
+    def jump_start(self) -> None:
+        self._set_command("jump_start")
+
+    def jump_end(self) -> None:
+        self._set_command("jump_end")
+
+    def enter_buffer(self) -> None:
+        self._set_command("buffer_enter")
+
+    def exit_buffer(self) -> None:
+        self._set_command("buffer_exit")
+
+    def capture_calibration_frame(self):
+        import numpy as np
+
+        if not self.engine.is_live:
+            return None
+        pkt = self.engine._grabber.read_latest() if self.engine._grabber else None
+        if pkt is None or pkt.frame is None:
+            return None
+        return pkt.frame.copy()
+
     def _clear_eof(self) -> None:
         self._at_eof = False
 
@@ -105,10 +132,35 @@ class PlaybackWorker(QThread):
         elif cmd == "restart":
             self._clear_eof()
             self._last_processed_pos = -1
+            self._ai_bootstrapped = False
+            self._last_ai_emit_time = 0.0
             self.engine.on_playback_action("restart", self.playback, prev)
             self.playback.mode = ViewMode.PAUSED
         elif cmd == "drs_call":
             self.engine.trigger_drs_call()
+        elif cmd == "jump_start":
+            self._clear_eof()
+            self.playback.frame_pos = 0
+            self.playback.mode = ViewMode.PAUSED
+            self.engine.on_playback_action("jump_start", self.playback, prev)
+            self._last_processed_pos = -1
+        elif cmd == "jump_end":
+            self._clear_eof()
+            max_pos = max(0, self._total - 1)
+            self.playback.frame_pos = max_pos
+            self.playback.mode = ViewMode.PAUSED
+            self.engine.on_playback_action("jump_end", self.playback, prev)
+            self._last_processed_pos = -1
+        elif cmd == "buffer_enter":
+            buf_len = len(self.engine.ring_buffer)
+            if buf_len > 0:
+                self.playback.mode = ViewMode.BUFFER
+                self.playback.buffer_index = buf_len - 1
+                self._last_processed_pos = -1
+        elif cmd == "buffer_exit":
+            if self.playback.mode == ViewMode.BUFFER:
+                self.playback.mode = ViewMode.PAUSED
+                self._last_processed_pos = -1
         elif cmd.startswith("seek:"):
             self._clear_eof()
             max_pos = max(0, self._total - 1)
@@ -119,16 +171,26 @@ class PlaybackWorker(QThread):
         elif cmd.startswith("back:"):
             self._clear_eof()
             delta = int(cmd.split(":")[1])
-            self.playback.frame_pos = max(0, self.playback.frame_pos - delta)
-            self.playback.mode = ViewMode.PAUSED
+            if self.playback.mode == ViewMode.BUFFER:
+                buf_len = len(self.engine.ring_buffer)
+                if buf_len:
+                    self.playback.buffer_index = max(0, self.playback.buffer_index - delta)
+            else:
+                self.playback.frame_pos = max(0, self.playback.frame_pos - delta)
+            self.playback.mode = ViewMode.PAUSED if self.playback.mode != ViewMode.BUFFER else ViewMode.BUFFER
             self.engine._sequential_play = False
             self._last_processed_pos = -1
         elif cmd.startswith("fwd:"):
             self._clear_eof()
             delta = int(cmd.split(":")[1])
-            max_pos = max(0, self._total - 1)
-            self.playback.frame_pos = min(max_pos, self.playback.frame_pos + delta)
-            self.playback.mode = ViewMode.PAUSED
+            if self.playback.mode == ViewMode.BUFFER:
+                buf_len = len(self.engine.ring_buffer)
+                if buf_len:
+                    self.playback.buffer_index = min(buf_len - 1, self.playback.buffer_index + delta)
+            else:
+                max_pos = max(0, self._total - 1)
+                self.playback.frame_pos = min(max_pos, self.playback.frame_pos + delta)
+            self.playback.mode = ViewMode.PAUSED if self.playback.mode != ViewMode.BUFFER else ViewMode.BUFFER
             self.engine._sequential_play = False
             self._last_processed_pos = -1
 
@@ -219,6 +281,9 @@ class PlaybackWorker(QThread):
                     live=pb.mode == ViewMode.PLAYING and not self._at_eof,
                 )
 
+            if self.engine.config.ai_enabled:
+                self._maybe_emit_live_advisory()
+
             if pb.mode == ViewMode.PLAYING:
                 pos = self.playback.frame_pos
                 self.playback.frame_pos += 1
@@ -229,6 +294,7 @@ class PlaybackWorker(QThread):
             if self.engine.state.verdict and self.engine.state.verdict != last_verdict:
                 last_verdict = self.engine.state.verdict
                 self.verdict_changed.emit(self.engine.state.verdict, self.engine.state.verdict_reason)
+                self._emit_delivery_evidence()
 
             elapsed_proc = time.perf_counter() - t0
             if elapsed_proc > 0:
@@ -259,6 +325,10 @@ class PlaybackWorker(QThread):
             "points": points,
             "pixel_points": [(p[0], p[1]) for p in st.trajectory_points],
             "frame_h": self._last_frame_h,
+            "stump_points": self.engine.stump_points,
+            "side_profile": list(st.height_profile) if st.height_profile else None,
+            "post_pad_profile": list(st.post_pad_profile) if st.post_pad_profile else None,
+            "height_hint": st.height_hint,
             "pitch_bounce": self._plane_point(st.pitch_point),
             "impact": self._plane_point(st.impact_point),
             "verdict": st.verdict,
@@ -277,24 +347,102 @@ class PlaybackWorker(QThread):
         return self._pixel_to_pitch(st.ball.x, st.ball.y, self._last_frame_w, self._last_frame_h)
 
     def _pixel_to_pitch(self, x: int, y: int, frame_w: int, frame_h: int) -> tuple[float, float]:
-        homography = self.engine._pitch_homography
-        if homography is not None:
-            from drs.fusion.calibration import pixel_to_pitch
-            pt = pixel_to_pitch(homography, x, y)
-            if pt is not None and -0.05 <= pt[0] <= 1.05 and -0.05 <= pt[1] <= 1.05:
-                return max(0.0, min(1.0, pt[0])), max(0.0, min(1.0, pt[1]))
-        nx = max(0.0, min(1.0, x / max(frame_w, 1)))
-        ny = max(0.0, min(1.0, 1.0 - y / max(frame_h, 1)))
-        return nx, ny
+        from drs.fusion.calibration import pixel_to_pitch_normalized
+
+        return pixel_to_pitch_normalized(
+            x, y,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            homography=self.engine._pitch_homography,
+            stump_points=self.engine.stump_points,
+        )
 
     def _plane_point(self, pt: tuple[int, int] | None) -> tuple[float, float] | None:
         if pt is None:
             return None
-        homography = self.engine._pitch_homography
-        if homography is not None:
-            from drs.fusion.calibration import pixel_to_pitch
-            converted = pixel_to_pitch(homography, pt[0], pt[1])
-            if converted is not None:
-                return converted
-        x, y = pt
-        return max(0.0, min(1.0, x / 1280.0)), max(0.0, min(1.0, 1.0 - y / 720.0))
+        return self._pixel_to_pitch(pt[0], pt[1], self._last_frame_w, self._last_frame_h)
+
+    def _emit_delivery_evidence(
+        self,
+        clip_path: str | None = None,
+        *,
+        manual: bool = False,
+        live: bool = False,
+    ) -> bool:
+        if not self.engine.config.ai_enabled:
+            return False
+        from drs.services.advisory.evidence import build_delivery_evidence
+
+        st = self.engine.state
+        evidence = build_delivery_evidence(
+            st,
+            mode=self.engine.config.mode,
+            frame_pos=self.playback.frame_pos,
+            delivery_id=st.delivery_count or 1,
+            stump_points=self.engine.stump_points,
+            clip_path=clip_path,
+            manual=manual,
+            live=live,
+        )
+        if evidence is None:
+            return False
+        st.ai_pending = True
+        self.delivery_evidence_ready.emit({
+            "evidence": evidence,
+            "force": manual or live,
+        })
+        return True
+
+    def _maybe_emit_live_advisory(self) -> None:
+        cfg = self.engine.config
+        if not cfg.ai_enabled or not cfg.ai_live_enabled:
+            return
+
+        st = self.engine.state
+        now = time.perf_counter()
+        if cfg.ai_skip_if_cv_confident:
+            if (
+                st.verdict in ("OUT", "NOT OUT")
+                and st.confidence_overall >= cfg.ai_cv_confidence_skip_threshold
+            ):
+                return
+
+        if st.ai_pending:
+            if self._ai_pending_since and (now - self._ai_pending_since) > 35.0:
+                st.ai_pending = False
+                self._ai_pending_since = 0.0
+            else:
+                if not self._ai_pending_since:
+                    self._ai_pending_since = now
+                return
+        interval = max(1.0, cfg.ai_live_interval_seconds)
+        ball_visible = st.ball.x != 0 or st.ball.y != 0
+        traj = len(st.trajectory_pitch_points)
+        stumps_ready = (
+            self.engine.stump_points is not None
+            and self.engine.stump_points.is_valid()
+        )
+
+        if not ball_visible and traj == 0 and not stumps_ready:
+            return
+
+        should_emit = False
+        if not self._ai_bootstrapped and (ball_visible or stumps_ready):
+            should_emit = True
+            self._ai_bootstrapped = True
+        elif ball_visible and (now - self._last_ai_emit_time) >= interval:
+            should_emit = True
+        elif self.playback.mode == ViewMode.PLAYING and (now - self._last_ai_emit_time) >= interval * 2:
+            # Keep AI updating during playback even when ball flickers off-screen
+            should_emit = True
+        elif traj >= self._last_ai_traj_count + 2 and ball_visible:
+            should_emit = True
+
+        if should_emit and self._emit_delivery_evidence(live=True):
+            self._last_ai_emit_time = now
+            self._last_ai_traj_count = traj
+            self._ai_pending_since = now
+
+    def request_advisory(self, clip_path: str | None = None) -> bool:
+        """On-demand AI analysis for current delivery."""
+        return self._emit_delivery_evidence(clip_path=clip_path, manual=True)
