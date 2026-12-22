@@ -15,6 +15,17 @@ from drs.fusion.calibration import (
 )
 
 
+def test_calibration_view_maps_clicks_to_the_original_frame():
+    from drs.ui.calibrate_stumps import StumpCalibrationUI
+
+    image = np.zeros((3840, 2160, 3), dtype=np.uint8)
+    ui = StumpCalibrationUI(image)
+    assert max(ui.view.shape[:2]) == 1600
+    original = ui._to_original(80, 120)
+    assert original == (int(round(80 / ui._scale)), int(round(120 / ui._scale)))
+    assert ui._to_view(original)[0] == 80 or abs(ui._to_view(original)[0] - 80) <= 1
+
+
 def test_stump_points_roundtrip():
     sp = StumpPoints((1, 2), (3, 4), (5, 6), (7, 8))
     d = sp.to_dict()

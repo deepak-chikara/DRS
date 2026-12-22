@@ -99,16 +99,19 @@ class EventDetector:
             if state.ball.prev_y_diff < min_motion:
                 state.pitch_counter = 0
             else:
+                on_pitch = False
                 for cnt in pitch_contours:
-                    if cv2.contourArea(cnt) > self.config.pitch_area_min:
-                        inside = cv2.pointPolygonTest(cnt, (x, y), False)
-                        if inside >= 0:
-                            state.pitch_counter += 1
-                        else:
-                            state.pitch_counter = 0
-                        if state.pitch_counter > self.config.pitch_stable_frames:
-                            state.pitch_point = (x, y)
+                    if cv2.contourArea(cnt) <= self.config.pitch_area_min:
+                        continue
+                    if cv2.pointPolygonTest(cnt, (x, y), False) >= 0:
+                        on_pitch = True
                         break
+                if on_pitch:
+                    state.pitch_counter += 1
+                else:
+                    state.pitch_counter = 0
+                if state.pitch_counter > self.config.pitch_stable_frames:
+                    state.pitch_point = (x, y)
 
         current_bat_leg = 10000
         for cnt in batsman_contours:

@@ -6,13 +6,14 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from cvzone.ColorModule import ColorFinder
 
-from ball_detect import ball_detect
 from batsman import batsman_detect
+from drs.detectors.ball_flight import BallFlightTracker
+from drs.detectors.sightscreen import SightScreenTracker
 from drs.detectors.yolo_detector import Detection, YOLODetector
+from drs.fusion.calibration import StumpPoints
 from drs.tracking.kalman_ball import BallTracker
-from pitch import pitch
+from pitch import SURFACE_UNKNOWN, anchored_pitch_contour, detect_pitch_surface
 
 
 @dataclass
@@ -25,6 +26,22 @@ class HybridResult:
     batsman_contours: list
     yolo_person: Detection | None
     pitch_contours: list
+    pitch_surface: str = SURFACE_UNKNOWN
+
+
+def _ground_pitch(contours: list, frame_h: int) -> list:
+    """Keep the playing surface. A yellow-green net at the top of the frame is not the pitch."""
+    if frame_h <= 0:
+        return contours
+    kept = []
+    for contour in contours:
+        moments = cv2.moments(contour)
+        if moments["m00"] == 0:
+            continue
+        center_y = moments["m01"] / moments["m00"]
+        if center_y > frame_h * 0.40:
+            kept.append(contour)
+    return kept or contours
 
 
 def _scale_contours(contours: list, sx: float, sy: float) -> list:
@@ -62,14 +79,27 @@ class HybridDetector:
         self.canny2 = canny2
         self.detection_scale = max(0.25, min(1.0, detection_scale))
         self.pitch_cache_frames = max(1, pitch_cache_frames)
-        self.color_finder = ColorFinder(False)
+        self._sightscreen = SightScreenTracker()
+        self._flight = BallFlightTracker()
         self.yolo = YOLODetector(yolo_model, yolo_ball_conf, yolo_person_conf) if detection_mode != "color" else None
         self.tracker = BallTracker()
         self._pitch_contours: list = []
+        self._pitch_surface: str = SURFACE_UNKNOWN
         self._pitch_cache_counter = 0
+        self._stump_points: StumpPoints | None = None
+
+    def set_stump_points(self, stump_points: StumpPoints | None) -> None:
+        """Use calibrated stumps as the 10 ft pitch-width anchor."""
+        changed = stump_points != self._stump_points
+        self._stump_points = stump_points
+        if changed:
+            self._pitch_contours = []
+            self._pitch_cache_counter = 0
 
     def reset_tracker(self) -> None:
         self.tracker.reset()
+        self._sightscreen.reset()
+        self._flight.reset()
 
     def update_hsv(self, hsv_values: dict) -> None:
         self.hsv_values = dict(hsv_values)
@@ -87,10 +117,13 @@ class HybridDetector:
     def process(self, img: np.ndarray) -> HybridResult:
         small, sx, sy = self._resize_for_detection(img)
 
-        _, color_x, color_y = ball_detect(small, self.color_finder, self.hsv_values)
-        if color_x:
-            color_x = int(color_x * sx)
-            color_y = int(color_y * sy)
+        # Full frame. The flight tracker shrinks internally and reads LAB lightness.
+        # The HSV largest-blob rule is not used: it locked onto noise on these clips.
+        found = self._flight.update(img)
+        if found is not None:
+            color_x, color_y = found
+        else:
+            color_x, color_y = 0, 0
 
         batsman_contours = _scale_contours(
             batsman_detect(small, self.rgb_lower, self.rgb_upper, self.canny1, self.canny2),
@@ -100,7 +133,27 @@ class HybridDetector:
 
         self._pitch_cache_counter += 1
         if self._pitch_cache_counter >= self.pitch_cache_frames or not self._pitch_contours:
-            self._pitch_contours = _scale_contours(pitch(small), sx, sy)
+            # Area limits are defined on the full frame. A shrunk frame needs the same limit scaled down.
+            area_scale = (small.shape[0] * small.shape[1]) / float(img.shape[0] * img.shape[1])
+            area_min = max(500, int(50000 * area_scale))
+            surface_contours, surface = detect_pitch_surface(small, area_min=area_min)
+            surface_contours = _ground_pitch(
+                _scale_contours(surface_contours, sx, sy),
+                img.shape[0],
+            )
+            self._pitch_surface = surface
+            stumps = self._stump_points
+            if stumps is not None and stumps.is_valid():
+                # Anchor on the full frame so stump rows are not lost to resize rounding.
+                anchored = anchored_pitch_contour(
+                    img,
+                    stumps,
+                    surface_contours,
+                    area_min=max(500, int(50000 * 0.15)),
+                )
+                self._pitch_contours = [anchored] if anchored is not None else surface_contours
+            else:
+                self._pitch_contours = surface_contours
             self._pitch_cache_counter = 0
         pitch_contours = self._pitch_contours
 
@@ -126,38 +179,19 @@ class HybridDetector:
         ball_source = "none"
         ball_conf = 0.0
 
-        if self.detection_mode == "yolo" and yolo_ball:
+        if color_x != 0 or color_y != 0:
+            ball_x, ball_y = color_x, color_y
+            ball_source = "tracker"
+            ball_conf = 0.78
+        elif self.detection_mode == "yolo" and yolo_ball:
             ball_x, ball_y = yolo_ball.x, yolo_ball.y
             ball_source = "yolo"
             ball_conf = yolo_ball.confidence
-        elif self.detection_mode == "color" and color_x != 0:
-            ball_x, ball_y = color_x, color_y
-            ball_source = "color"
-            ball_conf = 0.72
-        elif self.detection_mode == "hybrid":
-            if yolo_ball and yolo_ball.confidence >= (self.yolo.ball_conf if self.yolo else 1.0):
-                ball_x, ball_y = yolo_ball.x, yolo_ball.y
-                ball_source = "yolo"
-                ball_conf = yolo_ball.confidence
-            elif color_x != 0:
-                ball_x, ball_y = color_x, color_y
-                ball_source = "color"
-                ball_conf = 0.72
-            else:
-                pred = self.tracker.predict()
-                if pred:
-                    ball_x, ball_y = pred
-                    ball_source = "tracker"
-                    ball_conf = 0.45
+        # The flight tracker already coasts a short miss. Do not invent a ball
+        # on idle frames from the Kalman filter.
 
         if ball_x != 0 or ball_y != 0:
             self.tracker.update(ball_x, ball_y)
-        else:
-            pred = self.tracker.predict()
-            if pred and self.detection_mode == "hybrid":
-                ball_x, ball_y = pred
-                ball_source = "tracker"
-                ball_conf = 0.38
 
         if yolo_person and yolo_person.confidence >= 0.4:
             h = yolo_person.height
@@ -179,4 +213,5 @@ class HybridDetector:
             batsman_contours=batsman_contours,
             yolo_person=yolo_person,
             pitch_contours=pitch_contours,
+            pitch_surface=self._pitch_surface,
         )

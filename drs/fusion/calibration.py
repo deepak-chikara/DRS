@@ -9,8 +9,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# Three stumps span 9 inches (22.86 cm) across a 3.05 m pitch — matches pitch diagram.
-STUMP_SET_WIDTH_FRAC = 22.86 / 305.0
+# Three stumps span 9 inches (22.86 cm) across a 10 ft (3.05 m) pitch.
+PITCH_WIDTH_M = 3.05
+STUMP_SET_WIDTH_M = 0.2286
+STUMP_SET_WIDTH_FRAC = STUMP_SET_WIDTH_M / PITCH_WIDTH_M
+PITCH_TO_STUMP_WIDTH = PITCH_WIDTH_M / STUMP_SET_WIDTH_M
 
 
 @dataclass
@@ -158,6 +161,56 @@ def corridor_bounds_at_y(stump_points: StumpPoints, y: float) -> tuple[float, fl
     x_off = stump_x_at_y(stump_points.striker_off, stump_points.bowler_off, y)
     x_leg = stump_x_at_y(stump_points.striker_leg, stump_points.bowler_leg, y)
     return min(x_off, x_leg), max(x_off, x_leg)
+
+
+def pitch_bounds_at_y(stump_points: StumpPoints, y: float) -> tuple[float, float]:
+    """Return (x_min, x_max) of the 10 ft pitch at row y, stumps in the middle."""
+    x_min, x_max = corridor_bounds_at_y(stump_points, y)
+    center = 0.5 * (x_min + x_max)
+    half = 0.5 * (x_max - x_min) * PITCH_TO_STUMP_WIDTH
+    return center - half, center + half
+
+
+def stump_span_y(stump_points: StumpPoints) -> tuple[float, float]:
+    """Image rows covering both calibrated wickets."""
+    ys = (
+        stump_points.striker_off[1],
+        stump_points.striker_leg[1],
+        stump_points.bowler_off[1],
+        stump_points.bowler_leg[1],
+    )
+    return float(min(ys)), float(max(ys))
+
+
+def pitch_strip_polygon(
+    stump_points: StumpPoints,
+    y0: float,
+    y1: float,
+    *,
+    frame_w: int,
+    frame_h: int,
+) -> np.ndarray:
+    """Perspective quad of the 10 ft pitch between rows y0 and y1."""
+    top = min(y0, y1)
+    bot = max(y0, y1)
+    left_top, right_top = pitch_bounds_at_y(stump_points, top)
+    left_bot, right_bot = pitch_bounds_at_y(stump_points, bot)
+
+    def _clip_x(x: float) -> int:
+        return int(round(max(0.0, min(float(frame_w - 1), x))))
+
+    def _clip_y(y: float) -> int:
+        return int(round(max(0.0, min(float(frame_h - 1), y))))
+
+    return np.array(
+        [
+            [[_clip_x(left_top), _clip_y(top)]],
+            [[_clip_x(right_top), _clip_y(top)]],
+            [[_clip_x(right_bot), _clip_y(bot)]],
+            [[_clip_x(left_bot), _clip_y(bot)]],
+        ],
+        dtype=np.int32,
+    )
 
 
 def is_inside_corridor(x: int, y: int, stump_points: StumpPoints, margin_px: float = 0) -> bool:

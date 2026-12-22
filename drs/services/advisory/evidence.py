@@ -32,6 +32,7 @@ def infer_cv_verdict(
     stump_points: StumpPoints | None,
     *,
     live: bool = False,
+    finished: bool = False,
 ) -> tuple[str, str]:
     """Provisional OUT/NOT OUT/REVIEW from geometry when full verdict not latched yet."""
     x = state.ball.x
@@ -56,6 +57,14 @@ def infer_cv_verdict(
             return "REVIEW", f"{prefix}: ball {line} — likely hitting wickets if pad contact"
         return "REVIEW", f"{prefix}: ball {line}"
 
+    tracked = len(state.trajectory_pitch_points)
+    if finished and tracked == 0 and state.pitch_point is None and state.ball.x == 0:
+        return "REVIEW", "No ball was found in this clip"
+    if state.pitch_point is not None and (finished or state.ball.x == 0):
+        return "REVIEW", "Ball tracked onto the pitch — pad contact was not confirmed"
+    if tracked and (finished or state.ball.x == 0):
+        return "REVIEW", f"Ball tracked across {tracked} frames — impact was not confirmed"
+
     if live and state.ball.x != 0:
         return "REVIEW", "Live ball tracking — awaiting pad/impact moment"
 
@@ -79,6 +88,7 @@ def build_delivery_evidence(
     scorer: ConfidenceScorer | None = None,
     manual: bool = False,
     live: bool = False,
+    finished: bool = False,
 ) -> DeliveryEvidence | None:
     ball_visible = state.ball.x != 0 or state.ball.y != 0
     if not state.verdict and not manual and not live:
@@ -91,7 +101,9 @@ def build_delivery_evidence(
         cv_verdict = state.verdict
         cv_reason = state.verdict_reason
     else:
-        cv_verdict, cv_reason = infer_cv_verdict(state, stump_points, live=live or manual)
+        cv_verdict, cv_reason = infer_cv_verdict(
+            state, stump_points, live=live or manual, finished=finished,
+        )
 
     traj_count = len(state.trajectory_pitch_points)
     if traj_count == 0 and ball_visible:
@@ -106,8 +118,11 @@ def build_delivery_evidence(
     y = state.ball.y
     if state.impact_point is not None:
         x, y = state.impact_point
+    elif finished and x == 0 and y == 0 and state.trajectory_points:
+        x, y = int(state.trajectory_points[-1][0]), int(state.trajectory_points[-1][1])
+        ball_visible = True
 
-    rel = corridor_relative(x, y, stump_points)
+    rel = corridor_relative(x, y, stump_points) if x or y else None
 
     confidence_report = scorer.score(
         ball_confidence=state.ball.confidence,
@@ -128,8 +143,8 @@ def build_delivery_evidence(
         delivery_id=delivery_id,
         cv_verdict=cv_verdict,
         cv_reason=cv_reason,
-        ball_x=state.ball.x,
-        ball_y=state.ball.y,
+        ball_x=x,
+        ball_y=y,
         ball_source=state.ball.source,
         ball_confidence=state.ball.confidence,
         impact_point=state.impact_point,

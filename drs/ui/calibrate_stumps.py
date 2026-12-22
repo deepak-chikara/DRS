@@ -42,25 +42,50 @@ CORNER_LABELS = [
     "striker_end_right",
 ]
 
+# The click window stays a comfortable size. Saved points are still in the original frame.
+_CALIBRATE_LONG_SIDE = 1600
+
+
+def _calibration_view(image: np.ndarray) -> tuple[np.ndarray, float]:
+    height, width = image.shape[:2]
+    long_side = max(height, width)
+    if long_side <= _CALIBRATE_LONG_SIDE:
+        return image.copy(), 1.0
+    scale = _CALIBRATE_LONG_SIDE / long_side
+    view = cv2.resize(
+        image,
+        (max(1, int(width * scale)), max(1, int(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+    return view, scale
+
 
 class StumpCalibrationUI:
     def __init__(self, image: np.ndarray, title: str = "Calibrate stumps"):
-        self.image = image.copy()
-        self.display = image.copy()
+        self.image = image
+        self.view, self._scale = _calibration_view(image)
+        self.display = self.view.copy()
         self.points: list[tuple[int, int]] = []
         self.window = title
         self._labels = STUMP_LABELS
 
+    def _to_original(self, x: int, y: int) -> tuple[int, int]:
+        return int(round(x / self._scale)), int(round(y / self._scale))
+
+    def _to_view(self, point: tuple[int, int]) -> tuple[int, int]:
+        return int(round(point[0] * self._scale)), int(round(point[1] * self._scale))
+
     def _mouse_callback(self, event, x, y, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN and len(self.points) < 4:
-            self.points.append((x, y))
+            self.points.append(self._to_original(x, y))
             cv2.circle(self.display, (x, y), 6, (0, 255, 0), -1)
             label = self._labels[len(self.points) - 1]
             cv2.putText(self.display, label, (x + 8, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
             if len(self.points) == 4:
-                sp = StumpPoints(*self.points)
-                self.display = draw_stump_corridor(self.image.copy(), sp, fill=True)
-                for i, pt in enumerate(self.points):
+                view_points = [self._to_view(pt) for pt in self.points]
+                sp = StumpPoints(*view_points)
+                self.display = draw_stump_corridor(self.view.copy(), sp, fill=True)
+                for i, pt in enumerate(view_points):
                     cv2.circle(self.display, pt, 6, (0, 255, 0), -1)
                     cv2.putText(self.display, self._labels[i], (pt[0] + 8, pt[1] - 8),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
@@ -78,7 +103,7 @@ class StumpCalibrationUI:
                 break
             if key == ord("r"):
                 self.points.clear()
-                self.display = self.image.copy()
+                self.display = self.view.copy()
                 cv2.imshow(self.window, self.display)
             if key == ord("q"):
                 break
@@ -88,15 +113,16 @@ class StumpCalibrationUI:
 
 class CornerCalibrationUI:
     def __init__(self, image: np.ndarray, camera_name: str):
-        self.image = image.copy()
-        self.display = image.copy()
+        self.image = image
+        self.view, self._scale = _calibration_view(image)
+        self.display = self.view.copy()
         self.points: list[tuple[int, int]] = []
         self.window = f"Calibrate corners - {camera_name}"
         self._labels = CORNER_LABELS
 
     def _mouse_callback(self, event, x, y, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN and len(self.points) < 4:
-            self.points.append((x, y))
+            self.points.append((int(round(x / self._scale)), int(round(y / self._scale))))
             cv2.circle(self.display, (x, y), 5, (0, 255, 0), -1)
             label = self._labels[len(self.points) - 1]
             cv2.putText(self.display, label, (x + 5, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
@@ -114,7 +140,7 @@ class CornerCalibrationUI:
                 break
             if key == ord("r"):
                 self.points.clear()
-                self.display = self.image.copy()
+                self.display = self.view.copy()
                 cv2.imshow(self.window, self.display)
             if key == ord("q"):
                 break

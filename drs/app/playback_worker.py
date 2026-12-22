@@ -246,8 +246,10 @@ class PlaybackWorker(QThread):
                     self.playback.frame_pos = max(0, self._total - 1)
                     self.playback.mode = ViewMode.PAUSED
                     self.engine._sequential_play = False
+                    self.engine.finalize_tracked_delivery()
                     self._emit_last_frame()
                     self._emit_trajectory(final=True)
+                    self._emit_delivery_evidence(live=False, finished=True)
                     self.playback_ended.emit()
                 elif pb.frame_pos > 0:
                     self.playback.frame_pos = min(pb.frame_pos, max(0, self._total - 1))
@@ -368,6 +370,7 @@ class PlaybackWorker(QThread):
         *,
         manual: bool = False,
         live: bool = False,
+        finished: bool = False,
     ) -> bool:
         if not self.engine.config.ai_enabled:
             return False
@@ -381,8 +384,9 @@ class PlaybackWorker(QThread):
             delivery_id=st.delivery_count or 1,
             stump_points=self.engine.stump_points,
             clip_path=clip_path,
-            manual=manual,
+            manual=manual or finished,
             live=live,
+            finished=finished,
         )
         if evidence is None:
             return False

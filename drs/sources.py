@@ -10,6 +10,31 @@ from typing import Iterator
 
 import cv2
 
+# Replay clips are stored smaller. The picture on screen keeps the recording's own pixels.
+MAX_FRAME_LONG_SIDE = 1920
+
+
+def limit_frame_size(frame, max_long_side: int = MAX_FRAME_LONG_SIDE):
+    """Downscale a frame so its longest side is at most ``max_long_side`` pixels."""
+    if frame is None:
+        return frame
+    h, w = frame.shape[:2]
+    long_side = max(h, w)
+    if long_side <= max_long_side:
+        return frame
+    scale = max_long_side / long_side
+    return cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+
+
+def frame_for_archive(frame):
+    """A smaller copy for the replay buffer. Playback itself is not resized."""
+    if frame is None:
+        return None
+    limited = limit_frame_size(frame)
+    if limited is frame:
+        return frame.copy()
+    return limited
+
 
 @dataclass
 class FramePacket:

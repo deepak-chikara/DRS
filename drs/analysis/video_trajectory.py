@@ -13,6 +13,7 @@ from drs.decision.events import EventDetector
 from drs.detectors.hybrid import HybridDetector
 from drs.engine import DRSEngine
 from drs.fusion.calibration import StumpPoints, pixel_to_pitch_normalized
+from drs.sources import limit_frame_size
 from drs.state import DRSState
 
 
@@ -85,6 +86,7 @@ def extract_trajectories_from_video(
         detection_scale=cfg.detection_scale,
         pitch_cache_frames=1,
     )
+    detector.set_stump_points(engine.stump_points)
     events = EventDetector(cfg)
     state = DRSState()
     homography = engine._pitch_homography
@@ -102,6 +104,7 @@ def extract_trajectories_from_video(
         ret, frame = cap.read()
         if not ret or frame is None:
             break
+        frame = limit_frame_size(frame)
 
         last_fh, last_fw = frame.shape[:2]
 
@@ -218,6 +221,7 @@ def _fallback_single_delivery(
         detection_scale=cfg.detection_scale,
         pitch_cache_frames=1,
     )
+    detector.set_stump_points(stump_points)
     pitch_pts: list[tuple[float, float]] = []
     pixel_pts: list[tuple[float, float]] = []
     frame_h = 720
@@ -225,6 +229,7 @@ def _fallback_single_delivery(
         ret, frame = cap.read()
         if not ret or frame is None:
             break
+        frame = limit_frame_size(frame)
         frame_h = frame.shape[0]
         r = detector.process(frame)
         if r.ball_x != 0 or r.ball_y != 0:

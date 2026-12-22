@@ -13,6 +13,18 @@ from drs.ui.playback import ON_SCREEN_CONTROLS
 from drs.ui.stumps import draw_stump_corridor
 
 
+def _lift_dark_frame(img: np.ndarray) -> np.ndarray:
+    """Indoor phone frames are dim. Lift them for display without changing detection."""
+    if img is None or img.size == 0:
+        return img
+    if float(img.mean()) >= 128:
+        return img.copy()
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    lightness, a_channel, b_channel = cv2.split(lab)
+    lightness = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(lightness)
+    return cv2.cvtColor(cv2.merge((lightness, a_channel, b_channel)), cv2.COLOR_LAB2BGR)
+
+
 def match_panel_height(img: np.ndarray, target_height: int) -> np.ndarray:
     """Resize image to target height, preserving aspect ratio."""
     h, w = img.shape[:2]
@@ -36,17 +48,19 @@ def draw_overlays(
 
     role=\"leg_side\" skips end-on pitch/impact/verdict markers (wrong pixel space).
     """
-    out = img.copy()
+    out = _lift_dark_frame(img)
     if stump_points is not None and stump_points.is_valid():
         out = draw_stump_corridor(out, stump_points, fill=True)
 
+    # 8K frames are shown scaled down. A 2 px line disappears on the green mat.
+    pitch_thickness = max(2, int(round(max(out.shape[:2]) / 400)))
     for cnt in result.pitch_contours:
         if cv2.contourArea(cnt) > config.pitch_area_min:
-            cv2.drawContours(out, cnt, -1, (0, 255, 0), 2)
+            cv2.drawContours(out, [cnt], -1, (0, 255, 0), pitch_thickness)
 
     for cnt in result.batsman_contours:
         if cv2.contourArea(cnt) > config.batsman_area_min:
-            cv2.drawContours(out, cnt, -1, (0, 0, 255), 2)
+            cv2.drawContours(out, [cnt], -1, (0, 0, 255), 2)
 
     if role != "leg_side":
         if state.pitch_point is not None:
@@ -57,8 +71,22 @@ def draw_overlays(
             cv2.circle(out, state.impact_point, 10, (0, 0, 255), -1)
             cv2.putText(out, "Impact", state.impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
+    if role != "leg_side":
+        trail = state.trajectory_points[-12:]
+        for index, (tx, ty) in enumerate(trail):
+            shade = 90 + int(140 * (index + 1) / max(1, len(trail)))
+            cv2.circle(out, (int(tx), int(ty)), 4, (0, shade, shade), -1)
+
     if result.ball_x != 0 or result.ball_y != 0:
-        cv2.circle(out, (result.ball_x, result.ball_y), 6, (0, 255, 255), -1)
+        radius = max(18, int(max(out.shape[:2]) * 0.018))
+        center = (result.ball_x, result.ball_y)
+        cv2.circle(out, center, radius + 3, (0, 0, 0), 3)
+        cv2.circle(out, center, radius, (0, 255, 255), 3)
+        cv2.circle(out, center, 5, (0, 255, 255), -1)
+        cv2.line(out, (center[0] - radius - 8, center[1]), (center[0] - radius + 2, center[1]), (0, 255, 255), 2)
+        cv2.line(out, (center[0] + radius - 2, center[1]), (center[0] + radius + 8, center[1]), (0, 255, 255), 2)
+        cv2.line(out, (center[0], center[1] - radius - 8), (center[0], center[1] - radius + 2), (0, 255, 255), 2)
+        cv2.line(out, (center[0], center[1] + radius - 2), (center[0], center[1] + radius + 8), (0, 255, 255), 2)
 
     if role == "leg_side":
         if state.height_hint:

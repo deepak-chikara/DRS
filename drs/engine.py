@@ -23,13 +23,26 @@ from drs.paths import app_root, user_calibration_dir, user_clips_dir, user_match
 from drs.recording.delivery_clip import DRSCallRecord, DeliveryClipExporter, export_drs_call_clip
 from drs.recording.match_recorder import MatchRecorder
 from drs.session.logger import ClipExporter, DeliveryRecord, SessionLog
-from drs.sources import ThreadedFrameGrabber, VideoSource
+from drs.sources import ThreadedFrameGrabber, VideoSource, frame_for_archive
 from drs.state import DRSState
 from drs.sync.frame_sync import BufferedFrame, FrameSynchronizer, RingBuffer
 from drs.ui.display import draw_overlays, render_frame
 from drs.ui.playback import PlaybackState, ViewMode
 
 logger = logging.getLogger("drs.engine")
+
+
+def _same_flight(points: list[tuple[float, float]], x: int, y: int) -> bool:
+    """True when a long step still follows the recent ball direction."""
+    if len(points) < 2:
+        return False
+    (x0, y0), (x1, y1) = points[-2], points[-1]
+    vx, vy = x1 - x0, y1 - y0
+    wx, wy = float(x) - x1, float(y) - y1
+    denom = ((vx * vx + vy * vy) * (wx * wx + wy * wy)) ** 0.5
+    if denom == 0:
+        return False
+    return (vx * wx + vy * wy) / denom >= 0.7
 
 
 class DRSEngine:
@@ -77,6 +90,7 @@ class DRSEngine:
         self._prime_stumps_on_open = False
         self._last_drs_call_record_path: Path | None = None
         self._load_calibration()
+        self._sync_detector_stumps()
 
     def _make_detector(self) -> HybridDetector:
         hsv = self.config.ball_hsv or {
@@ -137,14 +151,21 @@ class DRSEngine:
             return self._source.total_frames
         return 0
 
+    def _sync_detector_stumps(self) -> None:
+        self.detector.set_stump_points(self._stump_points)
+        if self.detector_leg is not None:
+            self.detector_leg.set_stump_points(self._stump_points_leg)
+
     def set_stump_points(self, points: StumpPoints | None, *, from_calibration: bool = False) -> None:
         self._stump_points = points
         if points is not None:
             self._stump_points_locked = True
             self._stump_from_calibration = from_calibration
+        self._sync_detector_stumps()
 
     def set_stump_points_leg(self, points: StumpPoints | None) -> None:
         self._stump_points_leg = points
+        self._sync_detector_stumps()
 
     def reload_calibration(self) -> None:
         """Re-read calibration JSON into end-on / leg-side stump points."""
@@ -154,6 +175,7 @@ class DRSEngine:
         self._stump_points_leg = None
         self._pitch_homography = None
         self._load_calibration()
+        self._sync_detector_stumps()
 
     def capture_live_frames(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         """Grab latest end-on and (if dual) leg-side frames for live calibration."""
@@ -175,6 +197,7 @@ class DRSEngine:
             return
         self._stump_points = None
         self._stump_points_locked = False
+        self._sync_detector_stumps()
 
     def _try_lock_stumps_from_pitch(
         self,
@@ -192,6 +215,7 @@ class DRSEngine:
         if derived is not None:
             self._stump_points = derived
             self._stump_points_locked = True
+            self._sync_detector_stumps()
             logger.info("Locked stump corridor from pitch detection")
 
     def _load_calibration(self) -> None:
@@ -201,6 +225,7 @@ class DRSEngine:
                 self.config.calibration_file = str(user_cal)
             else:
                 logger.warning("No stump calibration — using pitch heuristic lines")
+                self._sync_detector_stumps()
                 return
 
         cal_path = Path(self.config.calibration_file)
@@ -211,6 +236,7 @@ class DRSEngine:
         cal = PitchCalibration.load(cal_path)
         if cal is None:
             logger.error("Could not load calibration: %s", cal_path)
+            self._sync_detector_stumps()
             return
         self._stump_points = (
             cal.get_stump_points("end_on")
@@ -228,6 +254,7 @@ class DRSEngine:
             self._stump_points_locked = True
             self._stump_from_calibration = True
             logger.info("Loaded stump calibration for ground '%s'", cal.ground_id)
+        self._sync_detector_stumps()
 
     def _open_live_camera(self, cam_key: str) -> tuple[VideoSource | None, ThreadedFrameGrabber | None, str]:
         cam = self.config.cameras.get(cam_key)
@@ -397,6 +424,21 @@ class DRSEngine:
         self._current_leg_frame = None
         self.session_log.save(user_sessions_dir())
 
+    def finalize_tracked_delivery(self) -> None:
+        """Mark the bounce when a short clip ends before the live pitch counter fills."""
+        if self.state.pitch_point is not None or not self.state.trajectory_points:
+            return
+        import cv2
+
+        for x, y in reversed(self.state.trajectory_points):
+            point = (float(x), float(y))
+            for contour in self.detector._pitch_contours:
+                if cv2.contourArea(contour) <= self.config.pitch_area_min:
+                    continue
+                if cv2.pointPolygonTest(contour, point, False) >= 0:
+                    self.state.pitch_point = (int(x), int(y))
+                    return
+
     def reset_delivery(self) -> None:
         self.state.reset_delivery()
         self.event_detector.reset()
@@ -430,11 +472,13 @@ class DRSEngine:
 
         if self.state.trajectory_pitch_points:
             last_nx, last_ny = self.state.trajectory_pitch_points[-1]
-            if ny > last_ny + 0.04:
+            last_x, last_y = self.state.trajectory_points[-1]
+            step = ((x - last_x) ** 2 + (y - last_y) ** 2) ** 0.5
+            # Keep a normal frame-to-frame step, including a ball that travels down the frame.
+            # A faster step is kept only when it continues the same flight onto the pitch.
+            if step < 4 or step > 280 or (step > 180 and not _same_flight(self.state.trajectory_points, x, y)):
                 return
             if abs(nx - last_nx) > 0.14 and abs(ny - last_ny) < 0.025:
-                return
-            if (nx - last_nx) ** 2 + (ny - last_ny) ** 2 < 0.00025:
                 return
 
         self.state.trajectory_points.append((float(x), float(y)))
@@ -712,13 +756,13 @@ class DRSEngine:
                 self._sequential_play = True
 
     def push_buffer(self, frame: np.ndarray, display: np.ndarray) -> None:
-        secondary = self._current_leg_frame.copy() if self._current_leg_frame is not None else None
+        secondary = frame_for_archive(self._current_leg_frame)
         self.ring_buffer.push(BufferedFrame(
             timestamp=time.time(),
-            primary_frame=frame.copy(),
+            primary_frame=frame_for_archive(frame),
             secondary_frame=secondary,
             state_snapshot={"verdict": self.state.verdict},
-            combined_frame=display.copy(),
+            combined_frame=frame_for_archive(display),
         ))
 
     def save_clip(self, playback: PlaybackState) -> Path | None:
