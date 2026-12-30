@@ -1,10 +1,10 @@
-"""Video display widget with verdict banner overlay."""
+"""Video display widget with a verdict banner above the picture."""
 
 from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from drs.app.image_utils import bgr_to_qimage
@@ -16,19 +16,49 @@ _VERDICT_COLORS = {
 }
 
 
+def verdict_banner_text(
+    verdict: str,
+    confidence: int = 0,
+    ai_verdict: str = "",
+    reason: str = "",
+) -> str:
+    text = verdict
+    if confidence:
+        text += f"  {confidence}%"
+    if ai_verdict and ai_verdict != verdict:
+        text += f"  · AI: {ai_verdict}"
+    if reason:
+        text += f"  — {reason}"
+    return text
+
+
+def style_verdict_banner(banner: QLabel, verdict: str) -> None:
+    color = _VERDICT_COLORS.get(verdict, "#546e7a")
+    banner.setStyleSheet(
+        f"background: {color}; color: white; font-weight: bold; padding: 8px 12px;"
+    )
+
+
 class VideoWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._banner = QLabel("", self)
+        self._banner.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._banner.setWordWrap(True)
+        self._banner.hide()
         self._label = QLabel("Open a video to begin", self)
         self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._label.setMinimumSize(640, 360)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._label)
+        layout.setSpacing(0)
+        layout.addWidget(self._banner)
+        layout.addWidget(self._label, stretch=1)
         self._verdict = ""
         self._confidence = 0
         self._ai_verdict = ""
+        self._reason = ""
         self._pixmap: QPixmap | None = None
 
     def show_frame(self, frame: np.ndarray | None) -> None:
@@ -50,17 +80,35 @@ class VideoWidget(QWidget):
         *,
         confidence: int = 0,
         ai_verdict: str = "",
+        reason: str = "",
     ) -> None:
         self._verdict = verdict or ""
         self._confidence = confidence
         self._ai_verdict = ai_verdict or ""
+        self._reason = reason or ""
+        self._refresh_banner()
         self._refresh_display()
 
     def clear_verdict_banner(self) -> None:
         self._verdict = ""
         self._confidence = 0
         self._ai_verdict = ""
+        self._reason = ""
+        self._refresh_banner()
         self._refresh_display()
+
+    def _refresh_banner(self) -> None:
+        if not self._verdict:
+            self._banner.clear()
+            self._banner.hide()
+            return
+        self._banner.setText(
+            verdict_banner_text(
+                self._verdict, self._confidence, self._ai_verdict, self._reason
+            )
+        )
+        style_verdict_banner(self._banner, self._verdict)
+        self._banner.show()
 
     def _refresh_display(self) -> None:
         if self._pixmap is None or self._pixmap.isNull():
@@ -70,31 +118,7 @@ class VideoWidget(QWidget):
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        if not self._verdict:
-            self._label.setPixmap(scaled)
-            return
-
-        composed = QPixmap(scaled.size())
-        composed.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(composed)
-        painter.drawPixmap(0, 0, scaled)
-
-        color = QColor(_VERDICT_COLORS.get(self._verdict, "#546e7a"))
-        banner_h = max(48, composed.height() // 10)
-        painter.fillRect(0, 0, composed.width(), banner_h, color)
-        painter.setPen(Qt.GlobalColor.white)
-        font = QFont()
-        font.setBold(True)
-        font.setPointSize(max(14, banner_h // 3))
-        painter.setFont(font)
-        text = self._verdict
-        if self._confidence:
-            text += f"  {self._confidence}%"
-        if self._ai_verdict and self._ai_verdict != self._verdict:
-            text += f"  · AI: {self._ai_verdict}"
-        painter.drawText(12, banner_h - 12, text)
-        painter.end()
-        self._label.setPixmap(composed)
+        self._label.setPixmap(scaled)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

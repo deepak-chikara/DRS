@@ -56,7 +56,10 @@ def run(config=None) -> int:
     window.show()
     if config.video_path and Path(config.video_path).is_file():
         window._start_worker()
-        window._status.showMessage(f"Loaded: {Path(config.video_path).name}")
+        window._status.showMessage(
+            f"Loaded: {Path(config.video_path).name} — paused on the first frame, Space to play"
+        )
+        window._ask_to_calibrate_before_review()
     return app.exec()
 
 

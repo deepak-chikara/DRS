@@ -10,6 +10,7 @@ from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
     QDockWidget,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QStatusBar,
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from drs import __app_name__, __version__
 from drs.app.about_dialog import AboutDialog
-from drs.app.advisory_panel import AdvisoryPanel
+from drs.app.advisory_panel import AdvisoryPanel, advisory_panel_title
 from drs.app.advisory_worker import AdvisoryWorker
 from drs.app.dual_calibrate_dialog import DualCalibrateDialog
 from drs.app.dual_video_widget import DualVideoWidget
@@ -40,7 +41,38 @@ from drs.paths import app_root, bundled_doc_path, user_calibration_dir, user_con
 from drs.services.advisory.factory import create_advisory_service
 from drs.services.advisory.models import AdvisoryResult, DeliveryEvidence
 from drs.ui.calibrate_stumps import calibrate_stumps_on_frame, read_calibration_frame
-from drs.ui.playback import ViewMode
+from drs.ui.display import overlay_key_text
+from drs.ui.playback import ViewMode, speed_readout_text
+
+
+def playback_status_error(msg: str) -> str:
+    """Status text for a playback or detection error, with the next action."""
+    text = (msg or "").strip() or "Playback error"
+    lower = text.lower()
+    if "detect" in lower or "yolo" in lower:
+        action = "Step to another frame, or lower Detection scale in Settings"
+    elif "camera" in lower or "live" in lower:
+        action = "Check the camera, then continue"
+    elif "frame" in lower:
+        action = "Step back, seek, or press R to restart"
+    else:
+        action = "Continue reviewing, or reopen the video"
+    if action.lower() in lower:
+        return text
+    return f"{text} — {action}"
+
+
+def review_stopped_text(msg: str) -> str:
+    """Modal text for a failure that stops the review, with the next action."""
+    text = (msg or "").strip() or "Review stopped"
+    lower = text.lower()
+    if "camera" in lower or "live" in lower:
+        action = "Check the camera, then start the live match again from File → Start Live Match."
+    else:
+        action = "Open another video with File → Open Video."
+    if action.lower() in lower:
+        return text
+    return f"{text}\n\n{action}"
 
 logger = logging.getLogger("drs.app")
 
@@ -56,32 +88,46 @@ class MainWindow(QMainWindow):
 
         self._engine = DRSEngine(config)
         self._worker: PlaybackWorker | None = None
+        self._review_epoch = 0
+        self._advisory_epoch = 0
 
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
         self._video_layout = layout
         self._video = VideoWidget()
+        self._overlay_key = QLabel(overlay_key_text())
+        self._overlay_key.setWordWrap(True)
+        self._overlay_key.setStyleSheet("color: #cccccc; padding: 4px 8px;")
         self._timeline = TimelineWidget()
         layout.addWidget(self._video, stretch=1)
+        layout.addWidget(self._overlay_key)
         layout.addWidget(self._timeline)
 
         self._diagram = PitchDiagramWidget()
-        dock = QDockWidget("Pitch diagram", self)
-        dock.setWidget(self._diagram)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self._diagram_dock = QDockWidget("Pitch diagram", self)
+        self._diagram_dock.setWidget(self._diagram)
+        self._diagram_dock.setMinimumWidth(320)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._diagram_dock)
 
         self._advisory_service = create_advisory_service(config)
         self._advisory_worker = AdvisoryWorker(self._advisory_service, self)
         self._advisory_panel = AdvisoryPanel()
         self._advisory_panel.set_provider_name(self._advisory_service.provider_name)
+        self._advisory_status_label = ""
+        self._advisory_result_provider = ""
         self._advisory_dock = QDockWidget("AI Review", self)
         self._advisory_dock.setWidget(self._advisory_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._advisory_dock)
+        self._advisory_dock.setMinimumHeight(180)
+        # Keep the two review docks apart so neither is hidden behind the other.
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self._advisory_dock)
+        self.resizeDocks([self._diagram_dock], [360], Qt.Orientation.Horizontal)
+        self.resizeDocks([self._advisory_dock], [220], Qt.Orientation.Vertical)
         if not config.ai_enabled:
             self._advisory_panel.set_enabled(False)
         else:
             self._advisory_worker.check_provider()
+        self._update_advisory_title()
         self._advisory_worker.advisory_ready.connect(self._on_advisory_ready)
         self._advisory_worker.advisory_failed.connect(self._on_advisory_failed)
         self._advisory_worker.provider_status.connect(self._on_advisory_status)
@@ -89,6 +135,8 @@ class MainWindow(QMainWindow):
         self._status = QStatusBar()
         self.setStatusBar(self._status)
         self._status.showMessage(f"{__app_name__} v{__version__} — Open a video to begin")
+        self._speed = QLabel("Process — fps · Source — fps · —")
+        self._status.addPermanentWidget(self._speed)
 
         self._build_menus()
         self._build_toolbar()
@@ -178,10 +226,11 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._exit_buffer)
 
     def _bind_timeline(self) -> None:
-        self._timeline.play_clicked.connect(self._play)
-        self._timeline.pause_clicked.connect(self._pause)
+        self._timeline.play_pause_clicked.connect(self._toggle_play)
         self._timeline.step_back_clicked.connect(lambda: self._step(5, back=True))
         self._timeline.step_forward_clicked.connect(lambda: self._step(5, back=False))
+        self._timeline.step_back_one_clicked.connect(lambda: self._step(1, back=True))
+        self._timeline.step_forward_one_clicked.connect(lambda: self._step(1, back=False))
         self._timeline.restart_clicked.connect(self._restart)
         self._timeline.position_changed.connect(self._seek)
 
@@ -207,6 +256,7 @@ class MainWindow(QMainWindow):
 
     def _start_worker(self) -> None:
         self._stop_worker()
+        self._clear_review_result()
         self._swap_video_widget()
         self._engine = DRSEngine(self.config)
         self._worker = PlaybackWorker(self._engine, self)
@@ -215,27 +265,53 @@ class MainWindow(QMainWindow):
         self._worker.verdict_changed.connect(self._on_verdict)
         self._worker.playback_ended.connect(self._on_playback_ended)
         self._worker.error.connect(self._on_error)
-        self._worker.fps_updated.connect(self._on_fps)
+        self._worker.warning.connect(self._on_warning)
+        self._worker.speed_updated.connect(self._on_speed)
         self._worker.recording_status.connect(self._on_recording_status)
         self._worker.trajectory_updated.connect(self._on_trajectory)
         self._worker.drs_clip_ready.connect(self._on_drs_clip_ready)
         self._worker.delivery_evidence_ready.connect(self._on_delivery_evidence)
         self._refresh_advisory_service()
+        if self.config.mode != "live":
+            # Show the first usable frame and wait. Calibration uses this picture.
+            self._worker.start_paused()
         self._worker.start()
-        if not self.config.mode == "live":
-            self._worker.play()
-            self._status.showMessage("Playing — Space to pause, R to restart")
+        self._sync_play_toggle()
+        self._timeline.set_buffer_mode(False)
+        if self.config.mode != "live":
+            self._status.showMessage("Paused on the first frame — Space to play, R to restart")
 
     def _on_frame_ready(self, frame) -> None:
         # Frames queued by a worker that has since been replaced must be dropped.
         if self.sender() is not self._worker:
             return
         self._video.show_frame(frame)
+        self._sync_review_to_frame()
+
+    def _clear_review_result(self) -> None:
+        self._review_epoch += 1
+        self._video.clear_verdict_banner()
+        self._advisory_panel.clear()
+
+    def _sync_review_to_frame(self) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        verdict = worker.engine.state.verdict or ""
+        shown = getattr(self._video, "_verdict", "")
+        if not verdict:
+            if shown:
+                self._clear_review_result()
+            return
+        if verdict != shown:
+            self._on_verdict(verdict, worker.engine.state.verdict_reason or "")
 
     def _refresh_advisory_service(self) -> None:
         self._advisory_service = create_advisory_service(self.config)
         self._advisory_worker.set_service(self._advisory_service)
         self._advisory_panel.set_provider_name(self._advisory_service.provider_name)
+        self._advisory_status_label = ""
+        self._advisory_result_provider = ""
         if self.config.ai_enabled:
             self._advisory_panel.set_enabled(True)
             self._advisory_dock.show()
@@ -243,9 +319,24 @@ class MainWindow(QMainWindow):
         else:
             self._advisory_panel.set_enabled(False)
             self._advisory_panel.set_provider_status(False, "Disabled — enable in Settings")
+        self._update_advisory_title()
+
+    def _update_advisory_title(self) -> None:
+        provider = getattr(self._advisory_service, "provider_name", "") or ""
+        if not self.config.ai_enabled:
+            provider = "none"
+        self._advisory_dock.setWindowTitle(
+            advisory_panel_title(
+                provider,
+                self._advisory_status_label,
+                self._advisory_result_provider,
+            )
+        )
 
     def _on_advisory_status(self, available: bool, label: str) -> None:
+        self._advisory_status_label = label
         self._advisory_panel.set_provider_status(available, label)
+        self._update_advisory_title()
         if self.config.ai_enabled and "Grok key is missing" in label:
             self._status.showMessage("Grok key is missing — using Ollama until XAI_API_KEY is set")
         elif self.config.ai_enabled and not available:
@@ -257,6 +348,8 @@ class MainWindow(QMainWindow):
                 )
 
     def _on_playback_ended(self) -> None:
+        self._timeline.set_playing(False)
+        self._timeline.set_buffer_mode(False)
         self._status.showMessage("End of video — press Play or R to restart")
         if not self._worker or not self.config.diagram_enabled:
             return
@@ -301,8 +394,9 @@ class MainWindow(QMainWindow):
         save_config(self.config, user_config_path())
         self._start_worker()
         self._status.showMessage(
-            f"Dual review: {Path(end_path).name} + {Path(leg_path).name}",
+            f"Dual review: {Path(end_path).name} + {Path(leg_path).name} — paused on the first frame, Space to play",
         )
+        self._ask_to_calibrate_before_review()
 
     def _load_video_path(self, path: str) -> None:
         self.config.mode = "file"
@@ -310,7 +404,10 @@ class MainWindow(QMainWindow):
         self.config.video_path = path
         save_config(self.config, user_config_path())
         self._start_worker()
-        self._status.showMessage(f"Loaded: {Path(path).name}")
+        self._status.showMessage(
+            f"Loaded: {Path(path).name} — paused on the first frame, Space to play"
+        )
+        self._ask_to_calibrate_before_review()
 
     def _start_live(self) -> None:
         dlg = LiveSetupDialog(self.config, self)
@@ -340,16 +437,53 @@ class MainWindow(QMainWindow):
                 if reply == QMessageBox.StandardButton.Yes:
                     self._calibrate(from_live=True)
 
+    def _ask_to_calibrate_before_review(self) -> None:
+        """Ask to calibrate a newly opened file before the first delivery is judged."""
+        if self.config.mode == "live":
+            return
+        if self.config.dual_camera_enabled:
+            if not self.needs_dual_setup(self.config) and not self.needs_setup(self.config):
+                return
+            reply = QMessageBox.question(
+                self,
+                "Calibrate dual cameras",
+                "This ground has no stump calibration.\n\n"
+                "Calibrate end-on and leg-side from the frames on screen before the first delivery is judged?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._calibrate_dual()
+            return
+        if not self.needs_setup(self.config):
+            return
+        reply = QMessageBox.question(
+            self,
+            "Calibrate stumps",
+            "This ground has no stump calibration.\n\n"
+            "Calibrate stumps from the frame on screen before the first delivery is judged?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._calibrate()
+
+    def _sync_play_toggle(self) -> None:
+        playing = bool(self._worker and self._worker.playback.mode == ViewMode.PLAYING)
+        self._timeline.set_playing(playing)
+
     def _play(self) -> None:
         if self._worker:
             self._worker.play()
+            self._timeline.set_playing(True)
+            self._timeline.set_buffer_mode(False)
 
     def _pause(self) -> None:
         if self._worker:
             self._worker.pause()
+            self._timeline.set_playing(False)
+            self._timeline.set_buffer_mode(False)
 
     def _toggle_play(self) -> None:
-        if self._worker and self._worker.playback.mode == ViewMode.PLAYING:
+        if self._timeline.is_playing():
             self._pause()
         else:
             self._play()
@@ -357,18 +491,28 @@ class MainWindow(QMainWindow):
     def _step(self, delta: int, back: bool) -> None:
         if not self._worker:
             return
+        self._clear_review_result()
         if back:
             self._worker.step_back(delta)
         else:
             self._worker.step_forward(delta)
+        self._timeline.set_playing(False)
+        if self._worker.playback.mode != ViewMode.BUFFER:
+            self._timeline.set_buffer_mode(False)
 
     def _restart(self) -> None:
         if self._worker:
+            self._clear_review_result()
             self._worker.restart()
+            self._timeline.set_playing(False)
+            self._timeline.set_buffer_mode(False)
 
     def _seek(self, pos: int) -> None:
         if self._worker:
+            self._clear_review_result()
             self._worker.seek(pos)
+            self._timeline.set_playing(False)
+            self._timeline.set_buffer_mode(False)
 
     def _drs_call(self) -> None:
         if not self._worker or not self._worker.engine.is_live:
@@ -521,7 +665,10 @@ class MainWindow(QMainWindow):
             if not Path(video).is_file():
                 QMessageBox.warning(self, "Calibrate", "Open a video or start live match first.")
                 return
-            frame = read_calibration_frame(video)
+            if self._worker and not self._worker.engine.is_live:
+                frame = self._worker.capture_calibration_frame()
+            else:
+                frame = read_calibration_frame(video)
         if frame is None:
             QMessageBox.critical(self, "Calibrate", "Cannot read calibration frame.")
             return
@@ -549,11 +696,26 @@ class MainWindow(QMainWindow):
         target = self._worker.engine if self._worker else self._engine
         target.set_stump_points(cam.stump_points, from_calibration=True)
         QMessageBox.information(self, "Calibration saved", str(out))
+        self._reload_current_clip_after_calibration()
+
+    def _reload_current_clip_after_calibration(self) -> None:
+        """Restart the open recorded clip so the new corridor is used immediately."""
+        if self.config.mode == "live":
+            return
+        if self._worker and self._worker.engine.is_live:
+            return
+        video = self.config.video_path
+        if not video or not Path(video).is_file():
+            return
+        self._start_worker()
+        self._status.showMessage(
+            "Calibration saved — clip reloaded with the new stump corridor"
+        )
 
     def _calibrate_dual(self) -> None:
         live_e = live_l = None
-        if self._worker and self._worker.engine.is_live:
-            live_e, live_l = self._worker.engine.capture_live_frames()
+        if self._worker:
+            live_e, live_l = self._worker.capture_calibration_pair()
             if live_e is None:
                 QMessageBox.warning(
                     self,
@@ -614,6 +776,11 @@ class MainWindow(QMainWindow):
         self._timeline.set_total(total)
 
     def _on_verdict(self, verdict: str, reason: str) -> None:
+        if self.sender() is not None and self.sender() is not self._worker:
+            return
+        if not verdict:
+            self._clear_review_result()
+            return
         conf_pct = 0
         ai_note = ""
         ai_verdict = ""
@@ -622,7 +789,9 @@ class MainWindow(QMainWindow):
             if self._worker.engine.state.ai_verdict:
                 ai_verdict = self._worker.engine.state.ai_verdict
                 ai_note = f" — AI: {ai_verdict}"
-        self._video.set_verdict_banner(verdict, confidence=conf_pct, ai_verdict=ai_verdict)
+        self._video.set_verdict_banner(
+            verdict, confidence=conf_pct, ai_verdict=ai_verdict, reason=reason
+        )
         self._status.showMessage(f"Verdict: {verdict} ({conf_pct}% confidence){ai_note} — {reason}")
         logger.info("UI verdict: %s (%d%%)", verdict, conf_pct)
 
@@ -639,10 +808,15 @@ class MainWindow(QMainWindow):
             return
         self._advisory_panel.show_evidence(evidence)
         self._advisory_panel.set_analyzing()
+        self._advisory_epoch = self._review_epoch
         self._advisory_worker.analyze(evidence, force=force)
 
     def _on_advisory_ready(self, result: AdvisoryResult) -> None:
+        if self._advisory_epoch != self._review_epoch:
+            return
         self._advisory_panel.show_result(result)
+        self._advisory_result_provider = result.provider or ""
+        self._update_advisory_title()
         if self._worker:
             self._worker.engine.apply_advisory_result(result)
             self._worker.engine.state.ai_pending = False
@@ -652,6 +826,8 @@ class MainWindow(QMainWindow):
         )
 
     def _on_advisory_failed(self, message: str) -> None:
+        if self._advisory_epoch != self._review_epoch:
+            return
         self._advisory_panel.show_error(message)
         if self._worker:
             self._worker.engine.state.ai_pending = False
@@ -704,13 +880,18 @@ class MainWindow(QMainWindow):
             return
         self._status.showMessage("AI analysis requested — see AI Review panel…")
 
+    def _on_warning(self, msg: str) -> None:
+        logger.warning(msg)
+        self._status.showMessage(playback_status_error(msg))
+
     def _on_error(self, msg: str) -> None:
         logger.error(msg)
-        QMessageBox.critical(self, "Error", msg)
+        stopped = review_stopped_text(msg)
+        self._status.showMessage(stopped.replace("\n\n", " — "))
+        QMessageBox.critical(self, "Review stopped", stopped)
 
-    def _on_fps(self, fps: float) -> None:
-        if fps < 15:
-            self._status.showMessage(f"Low FPS ({fps:.0f}) — lower detection scale in Settings")
+    def _on_speed(self, process_fps: float, source_fps: float, behind: bool) -> None:
+        self._speed.setText(speed_readout_text(process_fps, source_fps, behind))
 
     def closeEvent(self, event) -> None:
         self._stop_worker()
@@ -739,19 +920,33 @@ class MainWindow(QMainWindow):
 
     def _jump_start(self) -> None:
         if self._worker:
+            self._clear_review_result()
             self._worker.jump_start()
+            self._timeline.set_playing(False)
+            self._timeline.set_buffer_mode(False)
 
     def _jump_end(self) -> None:
         if self._worker:
+            self._clear_review_result()
             self._worker.jump_end()
+            self._timeline.set_playing(False)
+            self._timeline.set_buffer_mode(False)
 
     def _enter_buffer(self) -> None:
         if self._worker:
             self._worker.enter_buffer()
+            self._timeline.set_playing(False)
+            if len(self._worker.engine.ring_buffer) > 0:
+                self._timeline.set_buffer_mode(True)
+            else:
+                self._timeline.set_buffer_mode(False)
+                self._status.showMessage("No frames in the buffer yet — play or pause first, then press B")
 
     def _exit_buffer(self) -> None:
         if self._worker:
             self._worker.exit_buffer()
+            self._timeline.set_playing(False)
+            self._timeline.set_buffer_mode(False)
 
     @staticmethod
     def needs_setup(config: DRSConfig) -> bool:

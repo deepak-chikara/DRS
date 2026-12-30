@@ -28,6 +28,39 @@ STUMP_LABELS = [
     "bowler_leg",
 ]
 
+STUMP_DISPLAY_NAMES = {
+    "striker_off": "striker off",
+    "striker_leg": "striker leg",
+    "bowler_off": "bowler off",
+    "bowler_leg": "bowler leg",
+}
+
+
+def stump_click_order_text() -> str:
+    names = [STUMP_DISPLAY_NAMES[label] for label in STUMP_LABELS]
+    return "Order: " + ", ".join(f"{index} {name}" for index, name in enumerate(names, start=1))
+
+
+def next_stump_name(points_done: int) -> str:
+    if points_done >= len(STUMP_LABELS):
+        return ""
+    return STUMP_DISPLAY_NAMES[STUMP_LABELS[max(0, points_done)]]
+
+
+def stump_click_prompt(points_done: int) -> str:
+    order = stump_click_order_text()
+    if points_done >= len(STUMP_LABELS):
+        return f"All 4 stumps clicked. Enter to save, r to reset.  {order}"
+    return f"Next: {next_stump_name(points_done)}   {order}   Enter save, r reset, q quit"
+
+
+def draw_calibration_prompt(image: np.ndarray, prompt: str) -> np.ndarray:
+    out = image.copy()
+    banner_h = 36
+    cv2.rectangle(out, (0, 0), (out.shape[1], banner_h), (20, 20, 20), -1)
+    cv2.putText(out, prompt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+    return out
+
 PITCH_CORNERS = [
     [0.0, 0.0],
     [1.0, 0.0],
@@ -68,12 +101,16 @@ class StumpCalibrationUI:
         self.points: list[tuple[int, int]] = []
         self.window = title
         self._labels = STUMP_LABELS
+        self._paint_prompt()
 
     def _to_original(self, x: int, y: int) -> tuple[int, int]:
         return int(round(x / self._scale)), int(round(y / self._scale))
 
     def _to_view(self, point: tuple[int, int]) -> tuple[int, int]:
         return int(round(point[0] * self._scale)), int(round(point[1] * self._scale))
+
+    def _paint_prompt(self) -> None:
+        self.display = draw_calibration_prompt(self.display, stump_click_prompt(len(self.points)))
 
     def _mouse_callback(self, event, x, y, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN and len(self.points) < 4:
@@ -89,11 +126,13 @@ class StumpCalibrationUI:
                     cv2.circle(self.display, pt, 6, (0, 255, 0), -1)
                     cv2.putText(self.display, self._labels[i], (pt[0] + 8, pt[1] - 8),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+            self._paint_prompt()
             cv2.imshow(self.window, self.display)
 
     def run(self) -> list[tuple[int, int]]:
         cv2.namedWindow(self.window, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(self.window, self._mouse_callback)
+        self._paint_prompt()
         cv2.imshow(self.window, self.display)
         print(f"Click 4 stump bases in order: {STUMP_LABELS}")
         print("Press Enter when done, r to reset, q to quit.")
@@ -104,6 +143,7 @@ class StumpCalibrationUI:
             if key == ord("r"):
                 self.points.clear()
                 self.display = self.view.copy()
+                self._paint_prompt()
                 cv2.imshow(self.window, self.display)
             if key == ord("q"):
                 break

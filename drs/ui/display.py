@@ -12,10 +12,63 @@ from drs.detectors.hybrid import HybridResult
 from drs.detectors.pad_detector import PadSighting, corridor_drawable
 from drs.fusion.calibration import StumpPoints
 from drs.state import DRSState
-from drs.ui.playback import ON_SCREEN_CONTROLS
+from drs.ui.playback import ON_SCREEN_CONTROLS, review_frame_label
 from drs.ui.stumps import draw_stump_corridor
 
 _DISPLAY_SIDE = 1920
+
+# Overlay marks. The legend uses the same names and colours as the drawing.
+PAD_BOX_COLOR = (255, 0, 255)
+BAT_BOX_COLOR = (0, 140, 255)
+BALL_RING_COLOR = (0, 255, 255)
+PITCH_MARK_COLOR = (255, 0, 0)
+IMPACT_MARK_COLOR = (0, 0, 255)
+
+OVERLAY_LEGEND: tuple[tuple[str, str], ...] = (
+    ("Magenta Pad box", "Pad sighting"),
+    ("Orange Bat box", "Bat sighting"),
+    ("Cyan ball ring", "Current ball position after a locked flight"),
+    ("Pitch label", "Ball pitch point"),
+    ("Impact label", "Pad contact, Bat contact, or Contact?"),
+    ("Ball trail", "Recent ball path"),
+)
+
+
+def overlay_key_text() -> str:
+    """Short Qt overlay key listing the current marks."""
+    return "Marks: " + " · ".join(name for name, _meaning in OVERLAY_LEGEND)
+
+
+def present_overlay_marks(result: HybridResult, state: DRSState) -> list[str]:
+    """Marks actually drawn on this frame, not detectors that merely ran."""
+    marks: list[str] = []
+    if result.ball_x or result.ball_y or state.ball.x or state.ball.y:
+        marks.append("ball")
+    sighting = result.pad_sighting
+    bat_box = None
+    pad_box = None
+    if sighting is not None and sighting.found:
+        pad_box = sighting.pad_box
+        bat_box = sighting.bat_box
+    if bat_box is None:
+        bat_box = state.bat_box
+    if pad_box is None:
+        pad_box = state.pad_box
+    if bat_box is not None:
+        marks.append("bat")
+    if pad_box is not None:
+        marks.append("pad")
+    if state.pitch_point is not None:
+        marks.append("pitch")
+    return marks
+
+
+def overlay_frame_caption(result: HybridResult, state: DRSState) -> str:
+    label = review_frame_label(result.frame_index)
+    marks = present_overlay_marks(result, state)
+    if marks:
+        label += " " + "/".join(marks)
+    return label
 
 
 def _lift_dark_frame(img: np.ndarray) -> np.ndarray:
@@ -170,12 +223,12 @@ def draw_overlays(
     pad_thickness = max(2, int(round(max(out.shape[:2]) / 500)))
     if sighting is not None and sighting.found and sighting.pad_box is not None:
         px, py, pw, ph = sighting.pad_box
-        cv2.rectangle(out, (px, py), (px + pw, py + ph), (255, 0, 255), pad_thickness)
-        cv2.putText(out, "Pad", (px, max(18, py - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+        cv2.rectangle(out, (px, py), (px + pw, py + ph), PAD_BOX_COLOR, pad_thickness)
+        cv2.putText(out, "Pad", (px, max(18, py - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, PAD_BOX_COLOR, 2)
         if sighting.bat_box is not None:
             bx, by, bw, bh = sighting.bat_box
-            cv2.rectangle(out, (bx, by), (bx + bw, by + bh), (0, 140, 255), pad_thickness)
-            cv2.putText(out, "Bat", (bx, max(18, by - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 140, 255), 2)
+            cv2.rectangle(out, (bx, by), (bx + bw, by + bh), BAT_BOX_COLOR, pad_thickness)
+            cv2.putText(out, "Bat", (bx, max(18, by - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, BAT_BOX_COLOR, 2)
     else:
         for cnt in batsman_contours:
             if cv2.contourArea(cnt) > batsman_area_min:
@@ -183,11 +236,11 @@ def draw_overlays(
 
     if role != "leg_side":
         if pitch_point is not None:
-            cv2.circle(out, pitch_point, 8, (255, 0, 0), -1)
-            cv2.putText(out, "Pitch", pitch_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+            cv2.circle(out, pitch_point, 8, PITCH_MARK_COLOR, -1)
+            cv2.putText(out, "Pitch", pitch_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, PITCH_MARK_COLOR, 2)
 
         if impact_point is not None:
-            cv2.circle(out, impact_point, 10, (0, 0, 255), -1)
+            cv2.circle(out, impact_point, 10, IMPACT_MARK_COLOR, -1)
             label = "Impact"
             if state.contact_kind == "bat":
                 label = "Bat contact"
@@ -195,7 +248,7 @@ def draw_overlays(
                 label = "Pad contact"
             elif state.contact_kind == "review":
                 label = "Contact?"
-            cv2.putText(out, label, impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+            cv2.putText(out, label, impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, IMPACT_MARK_COLOR, 2)
 
     if role != "leg_side":
         trail = state.trajectory_points[-12:]
@@ -213,12 +266,12 @@ def draw_overlays(
         radius = max(18, int(max(out.shape[:2]) * 0.018))
         center = (ball_x, ball_y)
         cv2.circle(out, center, radius + 3, (0, 0, 0), 3)
-        cv2.circle(out, center, radius, (0, 255, 255), 3)
-        cv2.circle(out, center, 5, (0, 255, 255), -1)
-        cv2.line(out, (center[0] - radius - 8, center[1]), (center[0] - radius + 2, center[1]), (0, 255, 255), 2)
-        cv2.line(out, (center[0] + radius - 2, center[1]), (center[0] + radius + 8, center[1]), (0, 255, 255), 2)
-        cv2.line(out, (center[0], center[1] - radius - 8), (center[0], center[1] - radius + 2), (0, 255, 255), 2)
-        cv2.line(out, (center[0], center[1] + radius - 2), (center[0], center[1] + radius + 8), (0, 255, 255), 2)
+        cv2.circle(out, center, radius, BALL_RING_COLOR, 3)
+        cv2.circle(out, center, 5, BALL_RING_COLOR, -1)
+        cv2.line(out, (center[0] - radius - 8, center[1]), (center[0] - radius + 2, center[1]), BALL_RING_COLOR, 2)
+        cv2.line(out, (center[0] + radius - 2, center[1]), (center[0] + radius + 8, center[1]), BALL_RING_COLOR, 2)
+        cv2.line(out, (center[0], center[1] - radius - 8), (center[0], center[1] - radius + 2), BALL_RING_COLOR, 2)
+        cv2.line(out, (center[0], center[1] + radius - 2), (center[0], center[1] + radius + 8), BALL_RING_COLOR, 2)
 
     if role == "leg_side":
         if state.height_hint:
@@ -243,15 +296,7 @@ def draw_overlays(
             cv2.putText(out, state.verdict_reason[:55], (10, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
     if result.frame_index >= 0:
-        synced = (
-            result.frame_index
-            == result.ball_frame_index
-            == result.pad_frame_index
-            == result.pitch_frame_index
-        )
-        label = f"f{result.frame_index}"
-        if synced:
-            label += " ball/bat/pad/pitch"
+        label = overlay_frame_caption(result, state)
         cv2.putText(out, label, (10, out.shape[0] - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1)
 
     return out

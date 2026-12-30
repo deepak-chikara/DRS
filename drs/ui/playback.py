@@ -12,6 +12,23 @@ class ViewMode(Enum):
     BUFFER = "buffer"
 
 
+def speed_readout_text(process_fps: float, source_fps: float, behind: bool) -> str:
+    """Persistent playback speed: processing FPS, source FPS, and whether playback is behind."""
+    process = f"{process_fps:.0f}" if process_fps > 0 else "—"
+    source = f"{source_fps:.0f}" if source_fps > 0 else "—"
+    pace = "behind" if behind else "on time"
+    return f"Process {process} fps · Source {source} fps · {pace}"
+
+
+def review_frame_label(index: int, total: int | None = None) -> str:
+    """0-based frame number shared by the timeline and the video overlay."""
+    shown = max(0, int(index))
+    if total is None:
+        return f"Frame {shown}"
+    last = max(0, int(total) - 1)
+    return f"Frame {shown}/{last}"
+
+
 @dataclass
 class PlaybackState:
     mode: ViewMode = ViewMode.PLAYING

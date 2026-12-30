@@ -7,6 +7,7 @@ import time
 from PySide6.QtCore import QMutex, QThread, Signal
 
 from drs.engine import DRSEngine
+from drs.ui.calibrate_stumps import read_calibration_frame
 from drs.ui.playback import PlaybackState, ViewMode
 
 
@@ -16,7 +17,9 @@ class PlaybackWorker(QThread):
     verdict_changed = Signal(str, str)
     playback_ended = Signal()
     error = Signal(str)
+    warning = Signal(str)
     fps_updated = Signal(float)
+    speed_updated = Signal(float, float, bool)
     recording_status = Signal(float, str)
     trajectory_updated = Signal(object)
     drs_clip_ready = Signal(str)
@@ -40,6 +43,10 @@ class PlaybackWorker(QThread):
         self._last_ai_traj_count = 0
         self._ai_bootstrapped = False
         self._ai_pending_since = 0.0
+        self._last_verdict = ""
+        self._paused_advisory_key: tuple[int, str] | None = None
+        self._last_read_fail_pos = -1
+        self._live_read_warned = False
 
     def stop(self) -> None:
         self._running = False
@@ -89,15 +96,57 @@ class PlaybackWorker(QThread):
     def exit_buffer(self) -> None:
         self._set_command("buffer_exit")
 
-    def capture_calibration_frame(self):
-        import numpy as np
+    def start_paused(self) -> None:
+        """Open a recorded clip on its first frame and wait for Play."""
+        self.playback.mode = ViewMode.PAUSED
+        self.playback.frame_pos = 0
+        self._last_processed_pos = -1
 
-        if not self.engine.is_live:
+    def review_frame_index(self) -> int:
+        """Frame currently on screen. While playing, that is the last processed frame."""
+        if self._last_processed_pos >= 0:
+            return self._last_processed_pos
+        return max(0, int(self.playback.frame_pos))
+
+    def capture_calibration_frame(self):
+        if self.engine.is_live:
+            pkt = self.engine._grabber.read_latest() if self.engine._grabber else None
+            if pkt is None or pkt.frame is None:
+                return None
+            return pkt.frame.copy()
+        path = self.engine.config.video_path
+        if not path:
             return None
-        pkt = self.engine._grabber.read_latest() if self.engine._grabber else None
-        if pkt is None or pkt.frame is None:
-            return None
-        return pkt.frame.copy()
+        return read_calibration_frame(path, self.review_frame_index())
+
+    def capture_calibration_pair(self):
+        """End-on and leg-side frames for the picture currently under review."""
+        if self.engine.is_live:
+            return self.engine.capture_live_frames()
+        end_on = self.capture_calibration_frame()
+        leg_path = self.engine.config.video_path_leg_side
+        leg = None
+        if leg_path:
+            leg = read_calibration_frame(leg_path, self.review_frame_index())
+        return end_on, leg
+
+    def _seek_first_usable_frame(self) -> None:
+        """Stay paused, but skip a leading frame the file cannot decode."""
+        if self.engine.is_live or self.playback.frame_pos != 0:
+            return
+        frame, ok = self.engine.read_frame(self.playback)
+        if ok and frame is not None:
+            return
+        limit = min(max(self._total, 1), 30)
+        for pos in range(1, limit):
+            self.playback.frame_pos = pos
+            frame, ok = self.engine.read_frame(self.playback)
+            if ok and frame is not None:
+                self._last_processed_pos = -1
+                return
+        self.playback.frame_pos = 0
+        self._last_processed_pos = -1
+        self.error.emit("Cannot decode video frames")
 
     def _clear_eof(self) -> None:
         self._at_eof = False
@@ -129,9 +178,12 @@ class PlaybackWorker(QThread):
         elif cmd == "pause":
             self.playback.mode = ViewMode.PAUSED
             self.engine.on_playback_action("pause", self.playback, ViewMode.PLAYING)
+            self._maybe_start_paused_advisory()
         elif cmd == "restart":
             self._clear_eof()
             self._last_processed_pos = -1
+            self._last_verdict = ""
+            self._paused_advisory_key = None
             self._ai_bootstrapped = False
             self._last_ai_emit_time = 0.0
             self.engine.on_playback_action("restart", self.playback, prev)
@@ -144,6 +196,8 @@ class PlaybackWorker(QThread):
             self.playback.mode = ViewMode.PAUSED
             self.engine.on_playback_action("jump_start", self.playback, prev)
             self._last_processed_pos = -1
+            self._last_verdict = ""
+            self._paused_advisory_key = None
         elif cmd == "jump_end":
             self._clear_eof()
             max_pos = max(0, self._total - 1)
@@ -151,6 +205,8 @@ class PlaybackWorker(QThread):
             self.playback.mode = ViewMode.PAUSED
             self.engine.on_playback_action("jump_end", self.playback, prev)
             self._last_processed_pos = -1
+            self._last_verdict = ""
+            self._paused_advisory_key = None
         elif cmd == "buffer_enter":
             buf_len = len(self.engine.ring_buffer)
             if buf_len > 0:
@@ -168,6 +224,8 @@ class PlaybackWorker(QThread):
             self.playback.mode = ViewMode.PAUSED
             self.engine._sequential_play = False
             self._last_processed_pos = -1
+            self._last_verdict = ""
+            self._paused_advisory_key = None
         elif cmd.startswith("back:"):
             self._clear_eof()
             delta = int(cmd.split(":")[1])
@@ -180,6 +238,8 @@ class PlaybackWorker(QThread):
             self.playback.mode = ViewMode.PAUSED if self.playback.mode != ViewMode.BUFFER else ViewMode.BUFFER
             self.engine._sequential_play = False
             self._last_processed_pos = -1
+            self._last_verdict = ""
+            self._paused_advisory_key = None
         elif cmd.startswith("fwd:"):
             self._clear_eof()
             delta = int(cmd.split(":")[1])
@@ -193,6 +253,8 @@ class PlaybackWorker(QThread):
             self.playback.mode = ViewMode.PAUSED if self.playback.mode != ViewMode.BUFFER else ViewMode.BUFFER
             self.engine._sequential_play = False
             self._last_processed_pos = -1
+            self._last_verdict = ""
+            self._paused_advisory_key = None
 
     def _emit_last_frame(self) -> None:
         """Re-display the last valid frame after hitting EOF."""
@@ -220,8 +282,18 @@ class PlaybackWorker(QThread):
 
         self._total = max(self.engine.total_frames, 1)
         self._frames_seen = 0
+        if not self.engine.is_live and self.playback.mode == ViewMode.PAUSED:
+            self._seek_first_usable_frame()
+            frame, ok = self.engine.read_frame(self.playback)
+            if not ok or frame is None:
+                self.engine.close()
+                return
+        detector = getattr(self.engine, "detector", None)
+        yolo = getattr(detector, "yolo", None)
+        if yolo is not None and not getattr(yolo, "available", True):
+            self.warning.emit("YOLO detection is unavailable — using colour fallback")
         self.position_changed.emit(self.playback.frame_pos, self._total)
-        last_verdict = ""
+        self._last_verdict = ""
 
         while self._running:
             self._apply_command()
@@ -240,6 +312,12 @@ class PlaybackWorker(QThread):
 
             frame, read_ok = self.engine.read_frame(pb)
             if not read_ok:
+                if self.engine.is_live:
+                    if not self._live_read_warned:
+                        self.warning.emit("Live camera frame missed")
+                        self._live_read_warned = True
+                    time.sleep(0.05)
+                    continue
                 if pb.mode == ViewMode.PLAYING:
                     self._at_eof = True
                     self._total = max(self._total, self._frames_seen, pb.frame_pos)
@@ -249,11 +327,15 @@ class PlaybackWorker(QThread):
                     self.engine.finalize_tracked_delivery()
                     self._emit_last_frame()
                     self._emit_trajectory(final=True)
-                    self._emit_delivery_evidence(live=False, finished=True)
+                    self._maybe_start_paused_advisory()
                     self.playback_ended.emit()
-                elif pb.frame_pos > 0:
-                    self.playback.frame_pos = min(pb.frame_pos, max(0, self._total - 1))
-                    self._last_processed_pos = -1
+                else:
+                    if self._last_read_fail_pos != pb.frame_pos:
+                        self._last_read_fail_pos = pb.frame_pos
+                        self.warning.emit(f"Could not read frame {pb.frame_pos}")
+                    if pb.frame_pos > 0:
+                        self.playback.frame_pos = min(pb.frame_pos, max(0, self._total - 1))
+                        self._last_processed_pos = -1
                 time.sleep(0.05)
                 continue
 
@@ -265,7 +347,13 @@ class PlaybackWorker(QThread):
             if not self.engine.is_live:
                 self.engine.notify_frame_position(pb.frame_pos)
             live_index = None if self.engine.is_live else pb.frame_pos
-            display = self.engine.process_frame(frame, frame_index=live_index)
+            try:
+                display = self.engine.process_frame(frame, frame_index=live_index)
+            except Exception as exc:
+                self.warning.emit(f"Detection failed on this frame: {exc}")
+                display = frame
+            self._live_read_warned = False
+            self._last_read_fail_pos = -1
             self.engine.push_buffer(frame, display)
             self.frame_ready.emit(display)
             self._last_processed_pos = pb.frame_pos
@@ -284,7 +372,7 @@ class PlaybackWorker(QThread):
                     live=pb.mode == ViewMode.PLAYING and not self._at_eof,
                 )
 
-            if self.engine.config.ai_enabled:
+            if self.engine.config.ai_enabled and self.engine.is_live:
                 self._maybe_emit_live_advisory()
 
             if pb.mode == ViewMode.PLAYING:
@@ -294,14 +382,12 @@ class PlaybackWorker(QThread):
             else:
                 self.position_changed.emit(pb.frame_pos, self._total)
 
-            if self.engine.state.verdict and self.engine.state.verdict != last_verdict:
-                last_verdict = self.engine.state.verdict
-                self.verdict_changed.emit(self.engine.state.verdict, self.engine.state.verdict_reason)
-                self._emit_delivery_evidence()
+            self._publish_verdict_if_changed()
+            if pb.mode != ViewMode.PLAYING:
+                self._maybe_start_paused_advisory()
 
             elapsed_proc = time.perf_counter() - t0
-            if elapsed_proc > 0:
-                self.fps_updated.emit(1.0 / elapsed_proc)
+            self._emit_speed(elapsed_proc)
 
             if pb.mode == ViewMode.PLAYING and self.engine.video_fps > 0:
                 delay = max(0.001, 1.0 / self.engine.video_fps - elapsed_proc)
@@ -364,6 +450,36 @@ class PlaybackWorker(QThread):
         if pt is None:
             return None
         return self._pixel_to_pitch(pt[0], pt[1], self._last_frame_w, self._last_frame_h)
+
+    def _emit_speed(self, elapsed_proc: float) -> None:
+        process_fps = (1.0 / elapsed_proc) if elapsed_proc > 0 else 0.0
+        source_fps = float(self.engine.video_fps or 0.0)
+        behind = source_fps > 0 and process_fps < source_fps
+        if process_fps > 0:
+            self.fps_updated.emit(process_fps)
+        self.speed_updated.emit(process_fps, source_fps, behind)
+
+    def _publish_verdict_if_changed(self) -> None:
+        current_verdict = self.engine.state.verdict or ""
+        if current_verdict == self._last_verdict:
+            return
+        self._last_verdict = current_verdict
+        self.verdict_changed.emit(current_verdict, self.engine.state.verdict_reason or "")
+
+    def _maybe_start_paused_advisory(self) -> None:
+        """Start file-review AI only after a pause on a frame that has a verdict."""
+        if not self.engine.config.ai_enabled or self.engine.is_live:
+            return
+        if self.playback.mode == ViewMode.PLAYING:
+            return
+        verdict = self.engine.state.verdict or ""
+        if not verdict:
+            return
+        key = (int(self.playback.frame_pos), verdict)
+        if key == self._paused_advisory_key:
+            return
+        if self._emit_delivery_evidence():
+            self._paused_advisory_key = key
 
     def _emit_delivery_evidence(
         self,

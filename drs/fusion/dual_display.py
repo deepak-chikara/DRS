@@ -7,6 +7,9 @@ import numpy as np
 
 from drs.ui.display import match_panel_height
 
+END_ON_PANEL_LABEL = "End-on (line)"
+LEG_SIDE_PANEL_LABEL = "Leg-side (height)"
+
 
 def compose_dual_panels(
     end_on: np.ndarray,
@@ -29,14 +32,16 @@ def compose_dual_panels(
     sync_label = "SYNC OK" if sync_ok else "SYNC LOST"
     if sync_ms is not None:
         sync_label += f" ({sync_ms:.0f}ms)"
-    cv2.putText(canvas, sync_label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, sync_color, 1)
+    sync_size = cv2.getTextSize(sync_label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
+    sync_x = max(8, (total_w - sync_size[0]) // 2)
+    cv2.putText(canvas, sync_label, (sync_x, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, sync_color, 1)
 
     cv2.putText(
-        canvas, "End-on (line)",
+        canvas, END_ON_PANEL_LABEL,
         (8, bar_h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1,
     )
     cv2.putText(
-        canvas, "Leg side (height)",
+        canvas, LEG_SIDE_PANEL_LABEL,
         (left.shape[1] + gap + 8, bar_h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1,
     )
 

@@ -13,6 +13,61 @@ from PySide6.QtWidgets import (
 )
 
 from drs.services.advisory.models import AdvisoryResult, ConfidenceReport, DeliveryEvidence
+from drs.ui.playback import review_frame_label
+
+
+def advisory_panel_title(
+    provider_name: str,
+    status_label: str = "",
+    result_provider: str = "",
+) -> str:
+    """Dock title: active provider, and whether Grok fell back to Ollama."""
+    configured = (provider_name or "").strip().lower()
+    used = (result_provider or "").strip().lower()
+    label = status_label or ""
+    fell_back = (
+        "using ollama" in label.lower()
+        or "grok key is missing" in label.lower()
+        or (configured == "grok" and used == "ollama")
+    )
+    if configured in ("", "none", "ai") and not used:
+        return "AI Review — Disabled"
+    if fell_back:
+        return "AI Review — Ollama (Grok fell back)"
+    active = used or configured
+    if active == "grok":
+        return "AI Review — Grok"
+    if active == "ollama":
+        return "AI Review — Ollama"
+    if active in ("", "none", "ai"):
+        return "AI Review — Disabled"
+    return f"AI Review — {active.capitalize()}"
+
+
+def advisory_contact_label(contact_kind: str) -> str:
+    kind = (contact_kind or "").strip().lower()
+    if kind == "pad":
+        return "Pad contact"
+    if kind == "bat":
+        return "Bat contact"
+    if kind == "review":
+        return "Unclear bat or pad contact"
+    return "No contact recorded"
+
+
+def advisory_source_label(evidence: DeliveryEvidence) -> str:
+    live = bool(evidence.live_analysis) or str(evidence.mode).lower() == "live"
+    return "Live" if live else "File playback"
+
+
+def advisory_judging_text(evidence: DeliveryEvidence) -> str:
+    """Frame, contact kind, and source the AI panel is judging."""
+    frame = evidence.frame_index if evidence.frame_index >= 0 else evidence.frame_pos
+    return (
+        f"Judging {review_frame_label(frame)} · "
+        f"{advisory_contact_label(evidence.contact_kind)} · "
+        f"{advisory_source_label(evidence)}"
+    )
 
 
 class AdvisoryPanel(QWidget):
@@ -21,6 +76,8 @@ class AdvisoryPanel(QWidget):
         self._status = QLabel("AI: Disabled")
         self._status.setStyleSheet("font-weight: bold;")
         self._provider_name = "AI"
+        self._judging = QLabel("Judging: —")
+        self._judging.setWordWrap(True)
         self._cv_verdict = QLabel("CV verdict: —")
         self._confidence_bar = QProgressBar()
         self._confidence_bar.setRange(0, 100)
@@ -44,6 +101,7 @@ class AdvisoryPanel(QWidget):
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.addWidget(self._status)
+        layout.addWidget(self._judging)
         layout.addWidget(self._sep())
         layout.addWidget(self._cv_verdict)
         layout.addWidget(self._disagreement)
@@ -97,9 +155,9 @@ class AdvisoryPanel(QWidget):
 
     def show_evidence(self, evidence: DeliveryEvidence) -> None:
         self._last_cv_verdict = evidence.cv_verdict
-        live_tag = " [live]" if getattr(evidence, "live_analysis", False) else ""
+        self._judging.setText(advisory_judging_text(evidence))
         self._cv_verdict.setText(
-            f"CV verdict: {evidence.cv_verdict}{live_tag} — {evidence.cv_reason}"
+            f"CV verdict: {evidence.cv_verdict} — {evidence.cv_reason}"
         )
         self._disagreement.setText("")
         self._disagreement.setStyleSheet("")
@@ -147,7 +205,11 @@ class AdvisoryPanel(QWidget):
         self.set_provider_status(False, "Offline")
 
     def clear(self) -> None:
+        self._last_cv_verdict = ""
+        self._judging.setText("Judging: —")
         self._cv_verdict.setText("CV verdict: —")
+        self._disagreement.setText("")
+        self._disagreement.setStyleSheet("")
         self._confidence_bar.setValue(0)
         self._confidence_label.setText("Confidence: —")
         self._ai_verdict.setText("AI recommendation: —")

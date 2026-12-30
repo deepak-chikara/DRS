@@ -1,6 +1,6 @@
 # DRS — User Guide
 
-Decision Review System for club cricket. Review recorded match footage or live camera feeds, pause on a delivery, and inspect ball/pitch/impact overlays.
+Decision Review System for club cricket. Open a recorded clip or a live camera, pause on a delivery, and inspect ball flight, pad and bat boxes, and the stump corridor.
 
 ---
 
@@ -19,7 +19,7 @@ cd DRS
 .\.venv\Scripts\Activate.ps1
 ```
 
-Place your video in the `DRS` folder (e.g. `lbw.mp4`) or pass the path with `--video`.
+Open a video from **File → Open Video**, or pass the path with `--video`.
 
 ---
 
@@ -32,20 +32,23 @@ python main.py
 This launches the **DRS Pro** Qt desktop application with:
 
 - Menu bar (File, Tools, Help)
-- Video panel with stump corridor overlays
+- Video panel, with the verdict banner above the picture
 - Timeline slider and transport controls
+- Pitch diagram on the right and AI Review along the bottom, each with its own space
 - Setup wizard on first run (calibrate stumps per ground)
 
 ### Open a video
 
 **File → Open Video** or use the toolbar. Supported: `.mp4`, `.avi`, `.mov`.
 
+A recorded clip opens **paused on the first usable frame**. The status bar says so. If this ground has no stump calibration, DRS asks to calibrate from that frame before the first delivery is judged. Press **Space** to play, or **R** to restart.
+
 ### Dual-camera review (end-on + leg side)
 
 **File → Open Dual Review…** — select end-on video (line/corridor) then leg-side video (height).
 
-1. **Tools → Calibrate Dual Cameras…** — click four stump bases on one frame from each video.
-2. End-on drives OUT/NOT OUT; leg side drives the side elevation diagram (height assist only).
+1. **Tools → Calibrate Dual Cameras…** — click four stump bases on the frame currently on screen from each video.
+2. The dual view marks the left half as End-on (line) and the right half as Leg-side (height). End-on drives OUT/NOT OUT; leg side drives the side elevation diagram (height assist only).
 3. See [DUAL_CAMERA.md](DUAL_CAMERA.md) for mounting, sync, and live dual USB setup.
 
 ```powershell
@@ -61,19 +64,20 @@ python main.py --legacy-opencv
 ### Command-line video path
 
 ```powershell
-python main.py --video lbw-2.mp4
+python main.py --video path\to\clip.mp4
 ```
 
-(Opens Qt app; set video in File → Open if not auto-loaded.)
-
 ### How it works
-1. Video plays with **stump lines**, **ball tracking**, and **batsman detection** on every frame.
-2. Yellow perspective lines = stump corridor (off-stump to off-stump, leg-stump to leg-stump). Lines stay **fixed** once set — they do not move when the batsman moves.
-3. When the ball hits the pad inside the corridor, DRS shows **OUT**; outside = **NOT OUT**; uncertain = **REVIEW**. A large verdict banner appears on the video panel.
-4. Press **Space** to pause and step frame-by-frame with **J/K** or **A/D**.
-5. Press **R** to restart the video and reset the delivery state.
+1. A recorded clip stays paused until you press **Space**.
+2. The tracker follows a small ball only after a short, fast **ball flight**. A blob that never flies is not treated as the ball. After lock, the same path is held through the pitch and toward the batsman.
+3. Yellow perspective lines are the stump corridor. They stay **fixed** once set.
+4. A magenta **Pad** box and an orange **Bat** box mark the batsman. Contact is labelled **Pad contact**, **Bat contact**, or **Contact?** when bat or pad is unclear.
+5. Pad contact inside the corridor is **OUT**. Pad contact outside is **NOT OUT**. Bat before pad is **NOT OUT**. If bat or pad contact is not clear enough to decide, the verdict is **REVIEW**.
+6. The verdict banner sits **above** the picture and shows the verdict, confidence, and reason. The same reason also appears in the status bar.
+7. Frame numbers are **0-based**. The timeline and the overlay both show `Frame N` or `Frame N/last`.
+8. Press **Space** to pause. Step with **<** / **>** or **J** / **K** for one frame, and **<<** / **>>** or **A** / **D** for five frames. Drag the timeline slider to preview the frame before you release it.
 
-**Important:** OUT/NOT OUT is **line assist** for club review — not height, bat-pad, or snick. See Help → About.
+**Important:** DRS assists club review. It is not an official umpire decision. See Help → About.
 
 ### Live match (no YAML editing)
 
@@ -81,96 +85,78 @@ python main.py --video lbw-2.mp4
 
 ### Calibrate stump lines (do once per ground)
 
-When you move the camera to a new ground, calibrate the stump corridor:
+When you move the camera to a new ground, calibrate the stump corridor from the frame currently on screen:
 
-**Option A — inline at app start:**
+**Tools → Calibrate Stumps…** or the **Calibrate** toolbar button.
+
+The calibration window shows the next stump name and the click order: **striker off**, **striker leg**, **bowler off**, **bowler leg**.  
+Saved under the user calibration folder for that ground. After the save, the current clip reloads so the new corridor is used immediately.
+
+Command-line option:
+
 ```powershell
 python main.py --calibrate --ground-id riverside
 python main.py --calibrate --ground-id riverside --continue-after-calibrate
 ```
 
-Click in order: **striker off**, **striker leg**, **bowler off**, **bowler leg** stump bases.  
-Saved to `config/calibration/riverside.json`.
-
-**Option B — standalone tool:**
-```powershell
-python tools/calibrate_pitch.py --video lbw.mp4 --ground-id riverside --stumps-only
-```
-
-Then add to `config/default.yaml`:
-```yaml
-ground_id: "riverside"
-calibration_file: "config/calibration/riverside.json"
-```
-
-Without calibration, DRS locks stump lines from the **first frame** of the video (before batsman movement). Press **R** to restart and re-lock. For best accuracy, calibrate once per ground (see above).
+Without calibration, a suspected pad contact stays **REVIEW** until the corridor is set.
 
 ---
 
-## 3. Keyboard controls
+## 3. Controls
 
-All controls are listed on the right side of the screen.
+The Qt app lists transport buttons under the video: a **Play** / **Pause** toggle, **<**, **<<**, **>>**, **>**, and **Restart**. The toggle shows **Play** while paused and **Pause** while playing. A short overlay key under the picture lists the current marks: magenta Pad box, orange Bat box, cyan ball ring, pitch label, impact label, and ball trail. The timeline shows the 0-based frame number. The status bar keeps a speed readout: processing FPS, source FPS, and whether playback is behind.
 
-| Key | Action |
-|-----|--------|
-| **Space** | Play / Pause |
-| **A** or **D** | Step backward / forward 5 frames (when paused) |
-| **J** or **K** | Step backward / forward 1 frame (when paused) |
+| Control | Action |
+|---------|--------|
+| **Play** / **Pause** toggle, or **Space** | Play or pause. The button shows the current action |
+| **<** or **J** | Back 1 frame |
+| **>** or **K** | Forward 1 frame |
+| **<<** or **A** | Back 5 frames |
+| **>>** or **D** | Forward 5 frames |
+| Timeline slider | Preview the frame while dragging, then seek |
 | **Home** | Jump to start of video |
 | **End** | Jump to end of video |
-| **R** | Restart from beginning |
-| **B** | Scrub the last ~30 seconds from memory buffer |
-| **Esc** | Exit buffer scrub mode |
+| **Restart** or **R** | Restart from the beginning |
+| **B** | Scrub the recent memory buffer. The timeline shows **Buffer mode — press Esc to leave** |
+| **Esc** | Leave buffer scrub mode |
 | **S** | Save a clip to `sessions/clips/` |
-| **Q** | Quit |
+| **File → Exit** | Close the app |
 
 **Typical DRS review workflow**
-1. Play the video.
-2. Pause (**Space**) when you see a possible LBW.
-3. Step with **J/K** to find the exact impact frame.
-4. Read the overlays (impact point, pitch point, "LBW?" label).
-5. Press **Space** to continue or **S** to save the clip.
+1. Open the clip. It starts paused on the first usable frame.
+2. Calibrate stumps from that frame if this ground is not already calibrated.
+3. Press **Space** and watch the ball flight, Pad box, and Bat box.
+4. Pause on the contact frame. Step with **<** / **>** or **J** / **K** to the exact impact frame.
+5. Read the banner: **OUT**, **NOT OUT**, or **REVIEW**, plus the reason.
+6. If AI Review is enabled, pause on that contact frame or use **Tools → Analyze Delivery with AI**.
+7. Press **S** to save the clip if you need it later.
+
+Restart, seek, a new video, and leaving the contact frame clear the old verdict banner and AI result.
 
 ---
 
 ## 4. Configuration
 
-Edit `config/default.yaml`:
+Use **Tools → Settings** for ground, detection mode, and **Detection scale**. Recorded review uses the current ball-flight tracker.
 
-**File mode** uses the `video:` key only. Camera settings (`cameras:`) are for **live mode** — see `config/match.yaml`.
+`config/default.yaml` still holds the default file path, ground, buffer length, and detection scale. Camera settings (`cameras:`) are for **live mode** — see `config/match.yaml`.
 
 ```yaml
-video: "lbw.mp4"        # default video file
+video: "lbw.mp4"
 ground_id: "default"
-calibration_file: ""    # e.g. config/calibration/riverside.json
+calibration_file: ""
 
 detection:
-  mode: color             # keep as color for recorded video (fast)
-
-ball:
-  hsv: ...                # tune if ball is not detected
-
-batsman:
-  rgb_lower: ...          # tune if batsman outline is wrong
-  rgb_upper: ...
+  mode: color             # recorded video
 
 buffer_seconds: 30        # how much footage B (buffer) can scrub
+
+performance:
+  detection_scale: 0.35   # lower this in Settings if playback is behind
 ```
 
-### Tuning detection
-
-If ball or batsman are not detected correctly on your footage:
-
-**Batsman colours** — run the tuning tool:
-```powershell
-python batsman.py
-```
-Adjust trackbars until the batsman is highlighted, press **S** to print values, then copy them into `config/default.yaml` under `batsman`.
-
-**Ball colour** — edit `ball.hsv` in `config/default.yaml`, or test with:
-```powershell
-python ball_detect.py
-```
+If playback is slow or the speed readout says **behind**, open **Tools → Settings** and lower **Detection scale**.
 
 ---
 
@@ -179,13 +165,13 @@ python ball_detect.py
 ### Start a live match (Qt app — recommended)
 
 1. Connect USB camera(s).
-2. Edit [`config/match.yaml`](config/match.yaml) — set `source: 0` to your camera index.
-3. Run `python main.py` → **File → Start Live Match** (or `python main.py --live`).
+2. Run `python main.py` → **File → Start Live Match** (or `python main.py --live`).
+3. Set the camera in the live setup dialog if needed. `config/match.yaml` can also set `source: 0`.
 
 **What happens automatically:**
 
 - **Full match recording** to `%LOCALAPPDATA%\DRS\matches\{ground}_{timestamp}.mp4`
-- **60-second ring buffer** for instant DRS clips
+- **Ring buffer** for instant DRS clips
 - **Pitch diagram** panel (top-down ball path animation)
 - Status bar shows `REC mm:ss — filename`
 
@@ -194,7 +180,7 @@ python ball_detect.py
 When an LBW review is needed:
 
 1. Press **F9** or toolbar **DRS Call** immediately when the ball is bowled.
-2. DRS saves a clip: **12s before** + **8s after** the call (configurable in `match.yaml`).
+2. DRS saves a clip: **12s before** + **8s after** the call (configurable in Settings).
 3. A dialog offers to **open the clip** for frame-by-frame review (same as recorded video).
 4. Session JSON is saved under `%LOCALAPPDATA%\DRS\sessions\drs_call_*.json`.
 
@@ -223,7 +209,7 @@ For two cameras, set `secondary.enabled: true` and the second camera index.
 
 ### Pitch diagram (animated fallback)
 
-When live ball tracking is sparse, the **Pitch diagram** dock shows a top-down Hawk-Eye-style path:
+When live ball tracking is sparse, the **Pitch diagram** dock shows a top-down path:
 
 | Points tracked | Display |
 |----------------|---------|
@@ -233,17 +219,15 @@ When live ball tracking is sparse, the **Pitch diagram** dock shows a top-down H
 
 Calibrate stumps per ground for best diagram accuracy.
 
-### Export diagram from sample / recorded video
-
-Process any video (including `lbw.mp4`) into an animated top-down MP4:
+### Export diagram from recorded video
 
 ```powershell
-python tools/export_pitch_diagram.py --video lbw.mp4 --output output/lbw_diagram.mp4
+python tools/export_pitch_diagram.py --video path\to\clip.mp4 --output output/diagram.mp4
 ```
 
 In the Qt app: open the video → **Tools → Export Diagram Video...** — saves an MP4 and updates the dock panel.
 
-While playing a recorded video, the **Pitch diagram** dock on the right animates in sync with ball tracking (same as live mode).
+While a recorded video is open, the **Pitch diagram** dock animates with ball tracking.
 
 ---
 
@@ -251,16 +235,21 @@ While playing a recorded video, the **Pitch diagram** dock on the right animates
 
 | Overlay | Meaning |
 |---------|---------|
-| Yellow perspective lines | Stump corridor (calibrated or locked from first frame) |
+| Yellow perspective lines | Stump corridor |
 | Green contour | Detected pitch area |
-| Red contour | Detected batsman |
-| Cyan dot | Current ball position |
-| Blue "Pitch" marker | Ball pitch point (bounce) |
-| Red "Impact" marker | Ball near batsman (possible contact) |
-| **OUT** (red) | Pad contact inside stump corridor |
-| **NOT OUT** (green) | Pad contact outside stump corridor |
-| **REVIEW** (orange) | Uncertain — tune detection or calibrate stumps |
-| "LBW?" text | Impact suspected before verdict computed |
+| Magenta Pad box | Pad sighting |
+| Orange Bat box | Bat sighting |
+| Cyan ball ring | Current ball position after a locked flight |
+| Pitch label | Ball pitch point |
+| Impact label | Pad contact, Bat contact, or Contact? |
+| Ball trail | Recent ball path |
+| Motion label at the top of the picture | Current motion class |
+| **LBW?** | Impact suspected before a verdict |
+| **OUT** | Pad contact inside stump corridor |
+| **NOT OUT** | Pad contact outside the corridor, or bat before pad |
+| **REVIEW** | Bat or pad contact is unclear, the ball is missing, or the corridor is not set |
+| Banner above the picture | Verdict, confidence, and reason |
+| `Frame N/last` | 0-based frame number, same as the timeline. Present marks are listed beside it, such as `ball/pad` |
 
 DRS **assists** review; it does not make automatic ICC umpire decisions.
 
@@ -281,15 +270,17 @@ DRS **assists** review; it does not make automatic ICC umpire decisions.
 
 | Problem | Fix |
 |---------|-----|
-| Video won't open | Check file path; use `--video path\to\file.mp4` |
-| Playback slow | Lower `performance.detection_scale` in config (e.g. 0.35) |
-| Stump lines wrong | Run `python main.py --calibrate --ground-id your_ground` |
-| No OUT/NOT OUT shown | Pause on pad frame; calibrate stumps; tune ball/batsman |
-| No ball detected | Tune `ball.hsv` in config |
-| No batsman detected | Run `python batsman.py` and update config |
+| Video won't open | A dialog stops the review. Open another video with **File → Open Video** |
+| A frame cannot be read, or detection fails on one frame | The status bar names the problem and the next action. Step, seek, or press **R**. Lower **Settings → Detection scale** if detection keeps failing |
+| Playback slow or **behind** | **Tools → Settings → Detection scale** — lower the scale |
+| Stump lines wrong | **Tools → Calibrate Stumps…** on the frame currently on screen |
+| No OUT/NOT OUT shown | Pause on the contact frame; calibrate stumps; check the Pad and Bat boxes |
+| No ball mark | The tracker waits for a short, fast flight. Step to the delivery and watch the cyan ring |
+| REVIEW on contact | Bat or pad was unclear, the ball was missing, or the corridor was not set |
 | `ModuleNotFoundError` | Run `.\tools\setup_windows.ps1` and activate `.\.venv\Scripts\Activate.ps1` |
 | `numpy` tries to build from source | Use Python 3.11 through 3.14 so the pinned NumPy wheel installs; this set does not support Python 3.9 or 3.15 |
-| Camera not found | Try `source: 0`, `1`, or `2` in `config/match.yaml` |
+| Camera not found | Try `source: 0`, `1`, or `2` in the live setup dialog or `config/match.yaml` |
+| AI Review offline | Set `XAI_API_KEY` for Grok, or start Ollama and pull `llama3.2` |
 
 ---
 
@@ -303,16 +294,13 @@ DRS/
     match.yaml         ← live camera settings
   docs/
     USER_GUIDE.md      ← this file
-  ball_detect.py       ← ball detection module
-  batsman.py           ← batsman detection + tuning
-  pitch.py             ← pitch detection module
   drs/                 ← application code
   requirements.txt
 ```
 
 ---
 
-## 11. Building the Windows installer
+## 10. Building the Windows installer
 
 For vendors distributing DRS Pro:
 
@@ -327,7 +315,7 @@ Output: `dist/installer/DRS-Pro-Setup-1.0.0.exe`
 
 Customer data lives in `%LOCALAPPDATA%\DRS` — not the install folder.
 
-## 12. Advanced
+## 11. Advanced
 
 **Different config file:**
 ```powershell
@@ -341,62 +329,48 @@ detection:
   mode: hybrid
 ```
 
-**Requirements:** `opencv-python`, `numpy`, `cvzone`, `pyyaml`, `httpx`. Optional: `ultralytics` for live hybrid mode; Ollama for AI advisory.
+**Requirements:** `opencv-python`, `numpy`, `cvzone`, `pyyaml`, `httpx`. Optional: `ultralytics` for live hybrid mode; Ollama or Grok for AI Review.
 
 ---
 
-## 13. AI Advisory (Ollama)
+## 12. AI Review
 
-DRS Pro includes an optional **AI Review** panel that uses a local [Ollama](https://ollama.com) model to explain decisions, score evidence quality, and resolve ambiguous REVIEW cases.
+DRS Pro includes an optional **AI Review** panel. Computer vision stays primary. AI explains the delivery and can recommend a verdict. The dock title shows the active provider: **Grok**, **Ollama**, or **Ollama (Grok fell back)** when the Grok key is missing or a Grok request falls back. The panel names the frame, contact kind, and whether the source is file playback or live.
 
-### Setup Ollama
+### Setup
 
-1. Install Ollama from https://ollama.com
-2. Pull a model (recommended for speed and JSON output):
+1. For Grok, set `XAI_API_KEY`. If that key is missing, DRS uses Ollama.
+2. For Ollama, install from https://ollama.com and pull a model:
 
 ```powershell
 ollama pull llama3.2
 ```
 
-3. Ensure Ollama is running (`ollama serve` starts automatically on Windows).
+3. Ensure Ollama is running.
 
 ### Enable in DRS
 
-1. In the app: **Tools → Settings** (or **Tools → AI Settings**)
-2. Check **Enable AI Review panel and Ollama advisory**
-3. Set model to `llama3.2` (or your pulled model)
-4. Click **Test Ollama** — should say Connected
+1. **Tools → Settings** (or **Tools → AI Settings**)
+2. Check **Enable AI Review panel**
+3. Set the Ollama model if you are using Ollama
+4. Click **Test Ollama** if you need the local model
 5. Click **Save**
 
-Alternatively edit `%LOCALAPPDATA%\DRS\settings.yaml`:
-
-```yaml
-ai:
-  enabled: true
-  provider: ollama
-  min_confidence_auto: 0.72
-  resolve_review: true
-  ollama:
-    base_url: "http://127.0.0.1:11434"
-    model: "llama3.2"
-    timeout_seconds: 25
-    temperature: 0.1
-```
-
-Restart DRS Pro. The **AI Review** dock shows Ollama connection status.
+The **AI Review** dock title then shows the provider.
 
 ### How it works
 
-- **Computer vision** remains primary: ball detection and stump corridor geometry produce OUT / NOT OUT / REVIEW.
-- **Confidence scoring** downgrades weak OUT/NOT OUT calls to REVIEW when tracking or calibration is poor.
-- **AI advisory** runs asynchronously (never blocks video playback). It receives structured delivery evidence and returns a recommended verdict with reasoning.
-- AI may resolve **REVIEW → OUT/NOT OUT** when confidence is high; it **cannot silently override** a confident CV OUT/NOT OUT that it disagrees with.
+- **Computer vision** produces OUT / NOT OUT / REVIEW from ball flight, pad and bat contact, and the stump corridor.
+- **REVIEW** is used when bat or pad contact is not clear enough to decide, or when tracking or calibration is too weak.
+- **AI Review** runs in the background. It receives structured delivery evidence and returns a recommended verdict with reasoning.
+- On a recorded clip, AI does **not** start on every verdict flicker during playback. Pause on the contact frame, or press **Tools → Analyze Delivery with AI**.
+- A new clip, restart, seek, or leaving that contact frame clears the previous AI result.
+- AI may resolve **REVIEW → OUT/NOT OUT** when confidence is high; it does not silently override a confident CV OUT/NOT OUT that it disagrees with.
 
 ### File and live mode
 
-- **Tools → Analyze Delivery with AI** runs Ollama on the **current frame/delivery** (does not enable AI by itself).
-- **Automatic:** When AI is enabled, analysis also runs when OUT/NOT OUT/REVIEW is issued during playback.
-- **Live mode:** Press **DRS Call** (F9); when the clip is saved, AI review runs on that delivery.
+- **Recorded clip:** pause on the contact frame, or use **Tools → Analyze Delivery with AI**.
+- **Live mode:** AI can update during the match. After **DRS Call** (F9), AI review can run on the saved clip.
 
 ### Alternative free models
 
@@ -404,4 +378,4 @@ Restart DRS Pro. The **AI Review** dock shows Ollama connection status.
 ollama pull qwen2.5:3b
 ```
 
-Set `ai.ollama.model: "qwen2.5:3b"` in settings.
+Set the Ollama model in Settings.
