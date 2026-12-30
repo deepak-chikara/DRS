@@ -10,7 +10,8 @@ from typing import Iterator
 
 import cv2
 
-# Replay clips are stored smaller. The picture on screen keeps the recording's own pixels.
+# Replay clips and the review picture are stored and shown at this long side.
+# Detection still reads the recording's own pixels.
 MAX_FRAME_LONG_SIDE = 1920
 
 
@@ -42,6 +43,7 @@ class FramePacket:
     timestamp: float
     frame_index: int
     camera_name: str
+    archive_frame: object | None = None
 
 
 class VideoSource:
@@ -169,11 +171,11 @@ class VideoSource:
 
 
 class ThreadedFrameGrabber:
-    """Background thread that keeps only the latest frame (drops stale frames)."""
+    """Background thread that queues frames in order for live review."""
 
-    def __init__(self, source: VideoSource):
+    def __init__(self, source: VideoSource, queue_size: int = 48):
         self.source = source
-        self._queue: queue.Queue[FramePacket | None] = queue.Queue(maxsize=1)
+        self._queue: queue.Queue[FramePacket | None] = queue.Queue(maxsize=max(2, queue_size))
         self._thread: threading.Thread | None = None
         self._running = False
         self._last_packet: FramePacket | None = None
@@ -202,35 +204,101 @@ class ThreadedFrameGrabber:
                 frame_index=self.source.frame_index,
                 camera_name=self.source.camera_name,
             )
-            try:
-                self._queue.put_nowait(packet)
-            except queue.Full:
+            # Keep every captured frame. Dropping here would skip a contact frame
+            # and desynchronise the ball path from pad and pitch.
+            while self._running:
                 try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    pass
-                self._queue.put_nowait(packet)
+                    self._queue.put(packet, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
 
-    def read_latest(self, timeout: float = 1.0) -> FramePacket | None:
+    def read_next(self, timeout: float = 1.0) -> FramePacket | None:
+        """Take the oldest queued frame so live review stays in capture order."""
         try:
             packet = self._queue.get(timeout=timeout)
-            if packet is None:
-                return None
-            self._last_packet = packet
-            while True:
-                try:
-                    newer = self._queue.get_nowait()
-                    if newer is None:
-                        return None
-                    self._last_packet = newer
-                except queue.Empty:
-                    break
-            return self._last_packet
         except queue.Empty:
+            return None
+        if packet is None:
+            return None
+        self._last_packet = packet
+        return packet
+
+    def read_latest(self, timeout: float = 1.0) -> FramePacket | None:
+        """Newest frame, for calibration preview only. Playback uses read_next."""
+        packet = self.read_next(timeout=timeout)
+        if packet is None:
             return self._last_packet
+        while True:
+            try:
+                newer = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if newer is None:
+                return None
+            packet = newer
+            self._last_packet = newer
+        return packet
 
     def stop(self) -> None:
         self._running = False
         if self._thread is not None:
             self._thread.join(timeout=2.0)
         self.source.release()
+
+
+class FilePrefetcher:
+    """Decode the next file frames in order while the current frame is processed."""
+
+    def __init__(self, source: VideoSource, queue_size: int = 3):
+        self.source = source
+        self._queue: queue.Queue[FramePacket | None] = queue.Queue(maxsize=max(2, queue_size))
+        self._thread: threading.Thread | None = None
+        self._running = False
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+
+    def _read_loop(self) -> None:
+        while self._running:
+            ret, frame = self.source.read()
+            if not ret or frame is None:
+                packet = None
+            else:
+                packet = FramePacket(
+                    frame=frame,
+                    timestamp=time.time(),
+                    frame_index=self.source.frame_index,
+                    camera_name=self.source.camera_name,
+                    archive_frame=frame_for_archive(frame),
+                )
+            while self._running:
+                try:
+                    self._queue.put(packet, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+            if packet is None:
+                break
+
+    def read_next(self, timeout: float = 2.0) -> FramePacket | None:
+        try:
+            packet = self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        return packet
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break

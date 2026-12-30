@@ -23,7 +23,7 @@ from drs.paths import app_root, user_calibration_dir, user_clips_dir, user_match
 from drs.recording.delivery_clip import DRSCallRecord, DeliveryClipExporter, export_drs_call_clip
 from drs.recording.match_recorder import MatchRecorder
 from drs.session.logger import ClipExporter, DeliveryRecord, SessionLog
-from drs.sources import ThreadedFrameGrabber, VideoSource, frame_for_archive
+from drs.sources import FilePrefetcher, ThreadedFrameGrabber, VideoSource, frame_for_archive
 from drs.state import DRSState
 from drs.sync.frame_sync import BufferedFrame, FrameSynchronizer, RingBuffer
 from drs.ui.display import draw_overlays, render_frame
@@ -87,7 +87,14 @@ class DRSEngine:
         self._stump_from_calibration = False
         self._last_verdict = ""
         self._last_analysis_frame = -1
+        self._current_frame_index = -1
+        self._ball_frame_index = -1
+        self._pad_frame_index = -1
+        self._pitch_frame_index = -1
         self._prime_stumps_on_open = False
+        self._prefetch: FilePrefetcher | None = None
+        self._prefetch_leg: FilePrefetcher | None = None
+        self._archive_frame = None
         self._last_drs_call_record_path: Path | None = None
         self._load_calibration()
         self._sync_detector_stumps()
@@ -122,6 +129,22 @@ class DRSEngine:
     @property
     def is_live(self) -> bool:
         return self.config.mode == "live"
+
+    @property
+    def current_frame_index(self) -> int:
+        return self._current_frame_index
+
+    @property
+    def ball_frame_index(self) -> int:
+        return self._ball_frame_index
+
+    @property
+    def pad_frame_index(self) -> int:
+        return self._pad_frame_index
+
+    @property
+    def pitch_frame_index(self) -> int:
+        return self._pitch_frame_index
 
     @property
     def match_recording_path(self) -> Path | None:
@@ -371,7 +394,7 @@ class DRSEngine:
             ret, frame = self._source.read()
             if not ret or frame is None:
                 continue
-            result = self.detector.process(frame)
+            result = self.detector.process(frame, frame_index=frame_idx)
             score = score_pitch_frame_for_stump_lock(
                 result.pitch_contours,
                 self.config,
@@ -417,6 +440,7 @@ class DRSEngine:
         if self._source_leg:
             self._source_leg.release()
             self._source_leg = None
+        self._stop_file_prefetch()
         if self._source:
             self._source.release()
             self._source = None
@@ -526,7 +550,9 @@ class DRSEngine:
         self._drs_call_pending = None
         return clip_path
 
-    def process_frame(self, frame: np.ndarray) -> np.ndarray:
+    def process_frame(self, frame: np.ndarray, frame_index: int | None = None) -> np.ndarray:
+        if frame_index is not None:
+            self._current_frame_index = frame_index
         if self.dual_mode and self._current_leg_frame is not None:
             return self.process_dual_frames(frame, self._current_leg_frame)
         return self._process_end_on_frame(frame)
@@ -548,14 +574,24 @@ class DRSEngine:
 
     def _process_end_on_frame(self, frame: np.ndarray, *, record: bool = True) -> np.ndarray:
         self.state.update_ball_prev()
-        result = self.detector.process(frame)
+        result = self.detector.process(frame, frame_index=self._current_frame_index)
+        self._ball_frame_index = result.ball_frame_index
+        self._pad_frame_index = result.pad_frame_index
+        self._pitch_frame_index = result.pitch_frame_index
         self._try_lock_stumps_from_pitch(result.pitch_contours, frame.shape[0], frame.shape[1])
         self.state.ball.x = result.ball_x
         self.state.ball.y = result.ball_y
         self.state.ball.source = result.ball_source
         self.state.ball.confidence = result.ball_confidence
         self.state.update_ball_diff()
-        self.event_detector.process_frame(self.state, result.pitch_contours, result.batsman_contours)
+        self.event_detector.process_frame(
+            self.state,
+            result.pitch_contours,
+            result.batsman_contours,
+            pad_sighting=result.pad_sighting,
+            stump_points=self._stump_points,
+            frame_shape=frame.shape[:2],
+        )
         self._collect_trajectory(result.ball_x, result.ball_y, frame.shape[1], frame.shape[0])
         self.verdict_engine.evaluate(self.state, self._stump_points)
         self._maybe_log_delivery()
@@ -567,7 +603,7 @@ class DRSEngine:
     def _process_leg_side_frame(self, frame: np.ndarray, *, fuse_height: bool = True) -> np.ndarray:
         if self.detector_leg is None:
             return frame
-        result = self.detector_leg.process(frame)
+        result = self.detector_leg.process(frame, frame_index=self._current_frame_index)
         if fuse_height:
             self._collect_leg_trajectory(result.ball_x, result.ball_y, frame.shape[0])
         elif self._stump_points_leg is None or not self._stump_points_leg.is_valid():
@@ -635,17 +671,6 @@ class DRSEngine:
         self.state.ai_summary = result.summary
         self.state.ai_pending = False
 
-        if (
-            self.config.ai_resolve_review
-            and self.state.verdict == "REVIEW"
-            and result.valid
-            and result.recommended_verdict in ("OUT", "NOT OUT")
-            and result.confidence >= self.config.ai_min_confidence_auto
-        ):
-            self.state.verdict_reason = (
-                f"AI resolved REVIEW → {result.recommended_verdict}: {result.summary}"
-            )
-
         if self._last_drs_call_record_path and self._last_drs_call_record_path.is_file():
             from drs.recording.delivery_clip import patch_call_record_ai
             patch_call_record_ai(self._last_drs_call_record_path, result.to_dict())
@@ -661,8 +686,8 @@ class DRSEngine:
         record.ai_advisory = {
             **result.to_dict(),
             "prompt_version": PROMPT_VERSION,
-            "model": self.config.ollama_model,
-            "provider": self.config.ai_provider,
+            "model": result.model or self.config.ollama_model,
+            "provider": result.provider or self.config.ai_provider,
         }
 
     def _ai_advisory_dict_from_state(self) -> dict | None:
@@ -682,11 +707,12 @@ class DRSEngine:
             return frame, True
 
         if self.config.mode == "live":
-            pkt = self._grabber.read_latest() if self._grabber else None
+            pkt = self._grabber.read_next() if self._grabber else None
             if pkt is None:
                 return None, False
+            self._current_frame_index = max(0, pkt.frame_index - 1)
             if self.dual_mode and self._grabber_leg and self._frame_sync:
-                pkt_leg = self._grabber_leg.read_latest()
+                pkt_leg = self._grabber_leg.read_next()
                 synced = self._frame_sync.sync(pkt, pkt_leg)
                 self.state.sync_quality_ms = synced.sync_delta_ms
                 self._leg_sync_ok = synced.synced
@@ -705,28 +731,40 @@ class DRSEngine:
 
         if playback.mode == ViewMode.PLAYING:
             if not self._sequential_play:
+                self._stop_file_prefetch()
                 if playback.frame_pos > 0:
                     self._source.seek(playback.frame_pos)
                     if self.dual_mode and self._source_leg:
                         self._source_leg.seek(playback.frame_pos)
                 self._sequential_play = True
-            ret, frame = self._source.read()
+                self._start_file_prefetch()
+            elif self._prefetch is None:
+                self._start_file_prefetch()
+            packet = self._prefetch.read_next() if self._prefetch else None
+            if packet is None or packet.frame is None:
+                return None, False
+            frame = packet.frame
+            self._archive_frame = packet.archive_frame
+            self._current_frame_index = max(0, packet.frame_index - 1)
             leg_ok = True
             if self.dual_mode and self._source_leg:
-                ret_leg, leg_frame = self._source_leg.read()
-                leg_ok = bool(ret_leg and leg_frame is not None)
-                self._current_leg_frame = leg_frame.copy() if leg_ok else None
+                packet_leg = self._prefetch_leg.read_next() if self._prefetch_leg else None
+                leg_ok = packet_leg is not None and packet_leg.frame is not None
+                self._current_leg_frame = packet_leg.frame.copy() if leg_ok else None
                 self._leg_sync_ok = leg_ok
                 self.state.sync_quality_ms = 0.0 if leg_ok else None
             else:
                 self._current_leg_frame = None
-            return frame, bool(ret and frame is not None and leg_ok)
+            return frame, bool(frame is not None and leg_ok)
 
+        self._stop_file_prefetch()
         self._sequential_play = False
         self._source.seek(playback.frame_pos)
         if self.dual_mode and self._source_leg:
             self._source_leg.seek(playback.frame_pos)
         ret, frame = self._source.read()
+        if ret:
+            self._current_frame_index = max(0, self._source.frame_index - 1)
         if self.dual_mode and self._source_leg:
             ret_leg, leg_frame = self._source_leg.read()
             self._current_leg_frame = leg_frame.copy() if ret_leg and leg_frame is not None else None
@@ -739,7 +777,8 @@ class DRSEngine:
         if action in ("restart", "jump_start"):
             self.reset_delivery()
             self._last_analysis_frame = -1
-        if action in ("restart", "jump_start", "step_back", "step_forward", "jump_end"):
+        if action in ("restart", "jump_start", "step_back", "step_forward", "jump_end", "pause"):
+            self._stop_file_prefetch()
             self._sequential_play = False
         if action == "restart" and self._source:
             self._source.seek(0)
@@ -755,11 +794,31 @@ class DRSEngine:
             elif playback.mode == ViewMode.PLAYING and prev_mode == ViewMode.PAUSED:
                 self._sequential_play = True
 
+    def _start_file_prefetch(self) -> None:
+        if self._source is None or self.config.mode == "live":
+            return
+        self._stop_file_prefetch()
+        self._prefetch = FilePrefetcher(self._source)
+        self._prefetch.start()
+        if self.dual_mode and self._source_leg is not None:
+            self._prefetch_leg = FilePrefetcher(self._source_leg)
+            self._prefetch_leg.start()
+
+    def _stop_file_prefetch(self) -> None:
+        if self._prefetch is not None:
+            self._prefetch.stop()
+            self._prefetch = None
+        if self._prefetch_leg is not None:
+            self._prefetch_leg.stop()
+            self._prefetch_leg = None
+
     def push_buffer(self, frame: np.ndarray, display: np.ndarray) -> None:
         secondary = frame_for_archive(self._current_leg_frame)
+        primary = self._archive_frame if self._archive_frame is not None else frame_for_archive(frame)
+        self._archive_frame = None
         self.ring_buffer.push(BufferedFrame(
             timestamp=time.time(),
-            primary_frame=frame_for_archive(frame),
+            primary_frame=primary,
             secondary_frame=secondary,
             state_snapshot={"verdict": self.state.verdict},
             combined_frame=frame_for_archive(display),

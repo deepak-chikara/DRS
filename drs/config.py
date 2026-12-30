@@ -66,6 +66,8 @@ class DRSConfig:
     ollama_model: str = "llama3.2"
     ollama_timeout_seconds: float = 25.0
     ollama_temperature: float = 0.1
+    grok_model: str = "grok-4.7"
+    grok_base_url: str = "https://api.x.ai/v1"
     ai_live_enabled: bool = True
     ai_live_interval_seconds: float = 2.0
     ai_skip_if_cv_confident: bool = True
@@ -193,6 +195,8 @@ def load_config(path: str | Path) -> DRSConfig:
         ollama_model=data.get("ai", {}).get("ollama", {}).get("model", "llama3.2"),
         ollama_timeout_seconds=float(data.get("ai", {}).get("ollama", {}).get("timeout_seconds", 25)),
         ollama_temperature=float(data.get("ai", {}).get("ollama", {}).get("temperature", 0.1)),
+        grok_model=data.get("ai", {}).get("grok", {}).get("model", "grok-4.7"),
+        grok_base_url=data.get("ai", {}).get("grok", {}).get("base_url", "https://api.x.ai/v1"),
         ai_live_enabled=data.get("ai", {}).get("live_enabled", True),
         ai_live_interval_seconds=float(data.get("ai", {}).get("live_interval_seconds", 2.0)),
         ai_skip_if_cv_confident=data.get("ai", {}).get("skip_if_cv_confident", True),
@@ -260,6 +264,11 @@ def save_config(config: DRSConfig, path: str | Path) -> None:
         "model": config.ollama_model,
         "timeout_seconds": config.ollama_timeout_seconds,
         "temperature": config.ollama_temperature,
+    })
+    data["ai"].setdefault("grok", {})
+    data["ai"]["grok"].update({
+        "model": config.grok_model,
+        "base_url": config.grok_base_url,
     })
     data["ai"]["live_enabled"] = config.ai_live_enabled
     data["ai"]["live_interval_seconds"] = config.ai_live_interval_seconds

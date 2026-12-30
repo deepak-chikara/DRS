@@ -8,7 +8,7 @@ Decision Review System for club cricket. Review recorded match footage or live c
 
 ### Requirements
 - Windows 10/11
-- Python 3.11 or 3.12 for developer installs
+- Python 3.11, 3.12, 3.13, or 3.14 for developer installs
 - A cricket video file (`.mp4`) or USB webcam
 
 ### Install
@@ -288,7 +288,7 @@ DRS **assists** review; it does not make automatic ICC umpire decisions.
 | No ball detected | Tune `ball.hsv` in config |
 | No batsman detected | Run `python batsman.py` and update config |
 | `ModuleNotFoundError` | Run `.\tools\setup_windows.ps1` and activate `.\.venv\Scripts\Activate.ps1` |
-| `numpy` tries to build from source | Use Python 3.11 or 3.12; Python 3.14 is not supported by this pinned dependency set |
+| `numpy` tries to build from source | Use Python 3.11 through 3.14 so the pinned NumPy wheel installs; this set does not support Python 3.9 or 3.15 |
 | Camera not found | Try `source: 0`, `1`, or `2` in `config/match.yaml` |
 
 ---

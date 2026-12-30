@@ -5,12 +5,17 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from dataclasses import replace
+
 from drs.config import DRSConfig
 from drs.detectors.hybrid import HybridResult
+from drs.detectors.pad_detector import PadSighting, corridor_drawable
 from drs.fusion.calibration import StumpPoints
 from drs.state import DRSState
 from drs.ui.playback import ON_SCREEN_CONTROLS
 from drs.ui.stumps import draw_stump_corridor
+
+_DISPLAY_SIDE = 1920
 
 
 def _lift_dark_frame(img: np.ndarray) -> np.ndarray:
@@ -19,10 +24,25 @@ def _lift_dark_frame(img: np.ndarray) -> np.ndarray:
         return img
     if float(img.mean()) >= 128:
         return img.copy()
-    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    height, width = img.shape[:2]
+    work = img
+    long_side = max(height, width)
+    # CLAHE on a full 8K frame dominated review time. Lift a small copy, then
+    # restore the recording size so overlays stay in the same pixels.
+    if long_side > 960:
+        scale = 960.0 / float(long_side)
+        work = cv2.resize(
+            img,
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    lab = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)
     lightness, a_channel, b_channel = cv2.split(lab)
     lightness = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(lightness)
-    return cv2.cvtColor(cv2.merge((lightness, a_channel, b_channel)), cv2.COLOR_LAB2BGR)
+    lifted = cv2.cvtColor(cv2.merge((lightness, a_channel, b_channel)), cv2.COLOR_LAB2BGR)
+    if lifted.shape[0] != height or lifted.shape[1] != width:
+        lifted = cv2.resize(lifted, (width, height), interpolation=cv2.INTER_LINEAR)
+    return lifted
 
 
 def match_panel_height(img: np.ndarray, target_height: int) -> np.ndarray:
@@ -33,6 +53,81 @@ def match_panel_height(img: np.ndarray, target_height: int) -> np.ndarray:
     scale = target_height / h
     new_w = max(1, int(w * scale))
     return cv2.resize(img, (new_w, target_height), interpolation=cv2.INTER_AREA)
+
+
+def _display_view(img: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Draw 8K review marks on a 1920-long copy. Detection still uses the recording."""
+    height, width = img.shape[:2]
+    long_side = max(height, width)
+    if long_side <= _DISPLAY_SIDE:
+        return img, 1.0, 1.0
+    scale = _DISPLAY_SIDE / float(long_side)
+    small = cv2.resize(
+        img,
+        (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+    return small, width / float(small.shape[1]), height / float(small.shape[0])
+
+
+def _scale_point(point: tuple[int, int] | None, sx: float, sy: float) -> tuple[int, int] | None:
+    if point is None:
+        return None
+    return int(round(point[0] / sx)), int(round(point[1] / sy))
+
+
+def _scale_box(
+    box: tuple[int, int, int, int] | None,
+    sx: float,
+    sy: float,
+) -> tuple[int, int, int, int] | None:
+    if box is None:
+        return None
+    x, y, w, h = box
+    return (
+        int(round(x / sx)),
+        int(round(y / sy)),
+        max(1, int(round(w / sx))),
+        max(1, int(round(h / sy))),
+    )
+
+
+def _scale_contours(contours: list, sx: float, sy: float) -> list:
+    if sx == 1.0 and sy == 1.0:
+        return contours
+    scaled = []
+    for contour in contours:
+        copy = contour.copy().astype(np.float64)
+        copy[:, :, 0] /= sx
+        copy[:, :, 1] /= sy
+        scaled.append(copy.astype(np.int32))
+    return scaled
+
+
+def _scale_stumps(stump_points: StumpPoints | None, sx: float, sy: float) -> StumpPoints | None:
+    if stump_points is None or (sx == 1.0 and sy == 1.0):
+        return stump_points
+
+    def _pt(point: tuple[int, int]) -> tuple[int, int]:
+        return int(round(point[0] / sx)), int(round(point[1] / sy))
+
+    return StumpPoints(
+        striker_off=_pt(stump_points.striker_off),
+        striker_leg=_pt(stump_points.striker_leg),
+        bowler_off=_pt(stump_points.bowler_off),
+        bowler_leg=_pt(stump_points.bowler_leg),
+    )
+
+
+def _scale_sighting(sighting: PadSighting | None, sx: float, sy: float) -> PadSighting | None:
+    if sighting is None or (sx == 1.0 and sy == 1.0):
+        return sighting
+    return replace(
+        sighting,
+        pad_box=_scale_box(sighting.pad_box, sx, sy),
+        bat_box=_scale_box(sighting.bat_box, sx, sy),
+        batsman_box=_scale_box(sighting.batsman_box, sx, sy),
+    )
 
 
 def draw_overlays(
@@ -48,38 +143,75 @@ def draw_overlays(
 
     role=\"leg_side\" skips end-on pitch/impact/verdict markers (wrong pixel space).
     """
-    out = _lift_dark_frame(img)
-    if stump_points is not None and stump_points.is_valid():
-        out = draw_stump_corridor(out, stump_points, fill=True)
+    view, sx, sy = _display_view(img)
+    area_scale = 1.0 / (sx * sy)
+    pitch_area_min = config.pitch_area_min * area_scale
+    batsman_area_min = config.batsman_area_min * area_scale
+    draw_stumps = _scale_stumps(stump_points, sx, sy)
+    sighting = _scale_sighting(result.pad_sighting, sx, sy)
+    pitch_contours = _scale_contours(result.pitch_contours, sx, sy)
+    batsman_contours = _scale_contours(result.batsman_contours, sx, sy)
+    ball_x = int(round(result.ball_x / sx)) if result.ball_x else 0
+    ball_y = int(round(result.ball_y / sy)) if result.ball_y else 0
+    pitch_point = _scale_point(state.pitch_point, sx, sy)
+    impact_point = _scale_point(state.impact_point, sx, sy)
+
+    out = _lift_dark_frame(view)
+    frame_h, frame_w = out.shape[:2]
+    if corridor_drawable(draw_stumps, frame_w, frame_h, sighting):
+        out = draw_stump_corridor(out, draw_stumps, fill=True)
 
     # 8K frames are shown scaled down. A 2 px line disappears on the green mat.
     pitch_thickness = max(2, int(round(max(out.shape[:2]) / 400)))
-    for cnt in result.pitch_contours:
-        if cv2.contourArea(cnt) > config.pitch_area_min:
+    for cnt in pitch_contours:
+        if cv2.contourArea(cnt) > pitch_area_min:
             cv2.drawContours(out, [cnt], -1, (0, 255, 0), pitch_thickness)
 
-    for cnt in result.batsman_contours:
-        if cv2.contourArea(cnt) > config.batsman_area_min:
-            cv2.drawContours(out, [cnt], -1, (0, 0, 255), 2)
+    pad_thickness = max(2, int(round(max(out.shape[:2]) / 500)))
+    if sighting is not None and sighting.found and sighting.pad_box is not None:
+        px, py, pw, ph = sighting.pad_box
+        cv2.rectangle(out, (px, py), (px + pw, py + ph), (255, 0, 255), pad_thickness)
+        cv2.putText(out, "Pad", (px, max(18, py - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+        if sighting.bat_box is not None:
+            bx, by, bw, bh = sighting.bat_box
+            cv2.rectangle(out, (bx, by), (bx + bw, by + bh), (0, 140, 255), pad_thickness)
+            cv2.putText(out, "Bat", (bx, max(18, by - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 140, 255), 2)
+    else:
+        for cnt in batsman_contours:
+            if cv2.contourArea(cnt) > batsman_area_min:
+                cv2.drawContours(out, [cnt], -1, (0, 0, 255), 2)
 
     if role != "leg_side":
-        if state.pitch_point is not None:
-            cv2.circle(out, state.pitch_point, 8, (255, 0, 0), -1)
-            cv2.putText(out, "Pitch", state.pitch_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+        if pitch_point is not None:
+            cv2.circle(out, pitch_point, 8, (255, 0, 0), -1)
+            cv2.putText(out, "Pitch", pitch_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
 
-        if state.impact_point is not None:
-            cv2.circle(out, state.impact_point, 10, (0, 0, 255), -1)
-            cv2.putText(out, "Impact", state.impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+        if impact_point is not None:
+            cv2.circle(out, impact_point, 10, (0, 0, 255), -1)
+            label = "Impact"
+            if state.contact_kind == "bat":
+                label = "Bat contact"
+            elif state.contact_kind == "pad":
+                label = "Pad contact"
+            elif state.contact_kind == "review":
+                label = "Contact?"
+            cv2.putText(out, label, impact_point, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
     if role != "leg_side":
         trail = state.trajectory_points[-12:]
         for index, (tx, ty) in enumerate(trail):
             shade = 90 + int(140 * (index + 1) / max(1, len(trail)))
-            cv2.circle(out, (int(tx), int(ty)), 4, (0, shade, shade), -1)
+            cv2.circle(
+                out,
+                (int(round(tx / sx)), int(round(ty / sy))),
+                4,
+                (0, shade, shade),
+                -1,
+            )
 
-    if result.ball_x != 0 or result.ball_y != 0:
+    if ball_x != 0 or ball_y != 0:
         radius = max(18, int(max(out.shape[:2]) * 0.018))
-        center = (result.ball_x, result.ball_y)
+        center = (ball_x, ball_y)
         cv2.circle(out, center, radius + 3, (0, 0, 0), 3)
         cv2.circle(out, center, radius, (0, 255, 255), 3)
         cv2.circle(out, center, 5, (0, 255, 255), -1)
@@ -109,6 +241,18 @@ def draw_overlays(
         cv2.putText(out, state.verdict, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 3)
         if state.verdict_reason:
             cv2.putText(out, state.verdict_reason[:55], (10, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+
+    if result.frame_index >= 0:
+        synced = (
+            result.frame_index
+            == result.ball_frame_index
+            == result.pad_frame_index
+            == result.pitch_frame_index
+        )
+        label = f"f{result.frame_index}"
+        if synced:
+            label += " ball/bat/pad/pitch"
+        cv2.putText(out, label, (10, out.shape[0] - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1)
 
     return out
 

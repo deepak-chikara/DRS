@@ -74,6 +74,7 @@ class MainWindow(QMainWindow):
         self._advisory_service = create_advisory_service(config)
         self._advisory_worker = AdvisoryWorker(self._advisory_service, self)
         self._advisory_panel = AdvisoryPanel()
+        self._advisory_panel.set_provider_name(self._advisory_service.provider_name)
         self._advisory_dock = QDockWidget("AI Review", self)
         self._advisory_dock.setWidget(self._advisory_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._advisory_dock)
@@ -123,7 +124,7 @@ class MainWindow(QMainWindow):
         ai_act = QAction("Analyze Delivery with &AI", self)
         ai_act.triggered.connect(self._analyze_with_ai)
         tools_menu.addAction(ai_act)
-        ai_settings_act = QAction("AI &Settings (Ollama)...", self)
+        ai_settings_act = QAction("AI &Settings...", self)
         ai_settings_act.triggered.connect(self._settings)
         tools_menu.addAction(ai_settings_act)
         cal_act = QAction("&Calibrate Stumps...", self)
@@ -186,6 +187,8 @@ class MainWindow(QMainWindow):
 
     def _stop_worker(self) -> None:
         if self._worker:
+            # A slow-to-exit thread must not keep painting the previous source.
+            self._worker.blockSignals(True)
             self._worker.stop()
             self._worker = None
 
@@ -207,7 +210,7 @@ class MainWindow(QMainWindow):
         self._swap_video_widget()
         self._engine = DRSEngine(self.config)
         self._worker = PlaybackWorker(self._engine, self)
-        self._worker.frame_ready.connect(self._video.show_frame)
+        self._worker.frame_ready.connect(self._on_frame_ready)
         self._worker.position_changed.connect(self._on_position)
         self._worker.verdict_changed.connect(self._on_verdict)
         self._worker.playback_ended.connect(self._on_playback_ended)
@@ -223,9 +226,16 @@ class MainWindow(QMainWindow):
             self._worker.play()
             self._status.showMessage("Playing — Space to pause, R to restart")
 
+    def _on_frame_ready(self, frame) -> None:
+        # Frames queued by a worker that has since been replaced must be dropped.
+        if self.sender() is not self._worker:
+            return
+        self._video.show_frame(frame)
+
     def _refresh_advisory_service(self) -> None:
         self._advisory_service = create_advisory_service(self.config)
         self._advisory_worker.set_service(self._advisory_service)
+        self._advisory_panel.set_provider_name(self._advisory_service.provider_name)
         if self.config.ai_enabled:
             self._advisory_panel.set_enabled(True)
             self._advisory_dock.show()
@@ -236,10 +246,15 @@ class MainWindow(QMainWindow):
 
     def _on_advisory_status(self, available: bool, label: str) -> None:
         self._advisory_panel.set_provider_status(available, label)
-        if self.config.ai_enabled and not available:
-            self._status.showMessage(
-                "AI enabled but Ollama offline — run: ollama serve && ollama pull llama3.2"
-            )
+        if self.config.ai_enabled and "Grok key is missing" in label:
+            self._status.showMessage("Grok key is missing — using Ollama until XAI_API_KEY is set")
+        elif self.config.ai_enabled and not available:
+            if self._advisory_service.provider_name == "grok":
+                self._status.showMessage("Grok key is missing — using Ollama until XAI_API_KEY is set")
+            else:
+                self._status.showMessage(
+                    "AI enabled but Ollama offline — run: ollama serve && ollama pull llama3.2"
+                )
 
     def _on_playback_ended(self) -> None:
         self._status.showMessage("End of video — press Play or R to restart")
@@ -647,7 +662,7 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "AI Advisory",
-                "AI Review is not enabled.\n\nOpen Settings now to enable Ollama advisory?",
+                "AI Review is not enabled.\n\nOpen Settings now to enable AI advisory?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply == QMessageBox.StandardButton.Yes:
@@ -660,15 +675,23 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "AI Advisory", "AI service not configured.")
             return
         if not self._advisory_service.is_available():
-            QMessageBox.warning(
-                self,
-                "Ollama offline",
-                "Cannot reach Ollama at http://127.0.0.1:11434\n\n"
-                "1. Install Ollama from https://ollama.com\n"
-                "2. In a terminal: ollama pull llama3.2\n"
-                "3. Ensure Ollama is running (system tray)\n"
-                "4. Tools → Settings → Test Ollama",
-            )
+            if self._advisory_service.provider_name == "ollama":
+                QMessageBox.warning(
+                    self,
+                    "Ollama offline",
+                    "Grok key is missing, and Ollama is offline.\n\n"
+                    "Set XAI_API_KEY to use Grok, or start Ollama:\n"
+                    "1. Install Ollama from https://ollama.com\n"
+                    "2. In a terminal: ollama pull llama3.2\n"
+                    "3. Ensure Ollama is running (system tray)\n"
+                    "4. Tools → Settings → Test Ollama",
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "AI offline",
+                    "The advisory model is not available.",
+                )
             return
         ok = self._worker.request_advisory()
         if not ok:

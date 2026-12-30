@@ -34,7 +34,7 @@ No Python install required. Settings, calibration, and clips are stored in `%LOC
 
 ## Requirements to build
 
-- Python 3.10+ with project dependencies (`pip install -r requirements.txt pyinstaller`)
+- Python 3.11 through 3.14 with project dependencies (`pip install -r requirements.txt pyinstaller`)
 - Optional: Inno Setup 6 for the setup EXE
 
 ## Icon / name not showing?

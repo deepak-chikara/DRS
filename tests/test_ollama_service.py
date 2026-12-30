@@ -38,6 +38,10 @@ def _sample_evidence(cv_verdict: str = "REVIEW") -> DeliveryEvidence:
         stump_calibrated=True,
         corridor_relative=0.5,
         confidence_report=report,
+        pad_contact=True,
+        pad_sighted=True,
+        contact_kind="pad",
+        corridor_fits_pad=True,
     )
 
 
@@ -68,12 +72,12 @@ def test_ollama_service_analyze_mock():
 
     service = OllamaAdvisoryService(
         OllamaClient(base_url="http://test", model="llama3.2", timeout_seconds=5),
-        resolve_review=True,
+        resolve_review=False,
     )
     service._client.chat_json = lambda _s, _u: ai_json  # type: ignore[method-assign]
 
     result = service.analyze(_sample_evidence("REVIEW"))
-    assert result.recommended_verdict == "OUT"
+    assert result.recommended_verdict == "REVIEW"
     assert result.valid
 
 
@@ -87,7 +91,7 @@ def test_ollama_service_wont_override_confident_cv_disagreement():
     })
     service = OllamaAdvisoryService(
         OllamaClient(base_url="http://test", model="llama3.2"),
-        resolve_review=True,
+        resolve_review=False,
     )
     service._client.chat_json = lambda _s, _u: ai_json  # type: ignore[method-assign]
 

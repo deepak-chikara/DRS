@@ -171,6 +171,7 @@ def anchored_pitch_contour(
     surface_contours: list | None = None,
     *,
     area_min: int = 500,
+    surface: str | None = None,
 ) -> np.ndarray | None:
     """10 ft pitch strip centred on the calibrated stumps, clipped to the surface length."""
     if img is None or img.size == 0 or stump_points is None or not stump_points.is_valid():
@@ -181,7 +182,8 @@ def anchored_pitch_contour(
     y0, y1 = y_stump0, y_stump1
 
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    surface = classify_pitch_surface(img, area_min=max(200, area_min // 20))
+    if surface is None:
+        surface = classify_pitch_surface(img, area_min=max(200, area_min // 20))
     if surface == SURFACE_SOIL:
         mask = _clean_mask(soil_mask(hsv))
     elif surface == SURFACE_GREEN_MAT:

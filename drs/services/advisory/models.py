@@ -30,6 +30,14 @@ class ConfidenceReport:
         }
 
 
+def _point_list(point: tuple[int, int] | None) -> list[int] | None:
+    return list(point) if point else None
+
+
+def _box_list(box: tuple[int, int, int, int] | None) -> list[int] | None:
+    return list(box) if box else None
+
+
 @dataclass(frozen=True)
 class DeliveryEvidence:
     mode: str
@@ -53,11 +61,28 @@ class DeliveryEvidence:
     clip_path: str | None = None
     corridor_assessment: str = "unknown"
     live_analysis: bool = False
+    frame_index: int = -1
+    ball_path: tuple[tuple[int, int], ...] = ()
+    pad_sighted: bool = False
+    pad_contact: bool = False
+    pad_box: tuple[int, int, int, int] | None = None
+    bat_box: tuple[int, int, int, int] | None = None
+    contact_kind: str = ""
+    stump_points: dict[str, list[int]] | None = None
+    corridor_fits_pad: bool = False
+    in_line: bool | None = None
+    in_line_result: str = "unknown"
+    ball_frame_index: int = -1
+    pad_frame_index: int = -1
+    pitch_frame_index: int = -1
 
     def to_dict(self) -> dict[str, Any]:
+        pad_contact = self.pad_contact or self.pad_detected
+        frame_index = self.frame_index if self.frame_index >= 0 else self.frame_pos
         return {
             "mode": self.mode,
             "frame_pos": self.frame_pos,
+            "frame_index": frame_index,
             "delivery_id": self.delivery_id,
             "cv_verdict": self.cv_verdict,
             "cv_reason": self.cv_reason,
@@ -67,16 +92,30 @@ class DeliveryEvidence:
                 "source": self.ball_source,
                 "confidence": self.ball_confidence,
             },
-            "impact_point": list(self.impact_point) if self.impact_point else None,
-            "pitch_point": list(self.pitch_point) if self.pitch_point else None,
+            "current_ball_position": {"x": self.ball_x, "y": self.ball_y},
+            "ball_path": [list(pt) for pt in self.ball_path],
+            "impact_point": _point_list(self.impact_point),
+            "pitch_point": _point_list(self.pitch_point),
             "motion_class": self.motion_class,
-            "pad_detected": self.pad_detected,
+            "pad_detected": pad_contact,
+            "pad_contact": pad_contact,
+            "pad_sighted": self.pad_sighted,
+            "pad_box": _box_list(self.pad_box),
+            "bat_box": _box_list(self.bat_box),
+            "contact_kind": self.contact_kind or None,
             "trajectory_point_count": self.trajectory_point_count,
             "tracking_quality": self.tracking_quality,
             "stump_calibrated": self.stump_calibrated,
+            "stump_points": self.stump_points,
+            "corridor_fits_pad": self.corridor_fits_pad,
             "corridor_relative": self.corridor_relative,
             "corridor_assessment": self.corridor_assessment,
+            "in_line": self.in_line,
+            "in_line_result": self.in_line_result,
             "live_analysis": self.live_analysis,
+            "ball_frame_index": self.ball_frame_index,
+            "pad_frame_index": self.pad_frame_index,
+            "pitch_frame_index": self.pitch_frame_index,
             "confidence_report": self.confidence_report.to_dict(),
             "clip_path": self.clip_path,
         }
@@ -171,7 +210,6 @@ def parse_advisory_json(
     if not caveats:
         caveats = (
             "Height above stumps not assessed.",
-            "Bat before pad not assessed.",
             "Pitching outside off not assessed.",
         )
 

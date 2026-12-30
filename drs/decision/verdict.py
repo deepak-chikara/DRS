@@ -21,6 +21,18 @@ class VerdictEngine:
         state: DRSState,
         stump_points: StumpPoints | None,
     ) -> None:
+        if state.contact_kind == "review":
+            state.verdict = "REVIEW"
+            state.verdict_reason = "Bat or pad contact is not clear enough to decide"
+            self._apply_confidence(state, stump_points)
+            return
+
+        if state.contact_kind == "bat":
+            state.verdict = "NOT OUT"
+            state.verdict_reason = "Ball hit the bat before the pad"
+            self._apply_confidence(state, stump_points)
+            return
+
         pad_event = state.pad_detected or (
             state.impact_locked and state.last_motion_class == "Pad"
         )
@@ -38,7 +50,7 @@ class VerdictEngine:
             self._apply_confidence(state, stump_points)
             return
 
-        if state.bat_leg == 10000:
+        if state.bat_leg == 10000 and not state.pad_sighted:
             state.verdict = "REVIEW"
             state.verdict_reason = "Pad suspected but batsman not detected"
             self._apply_confidence(state, stump_points)
@@ -47,6 +59,12 @@ class VerdictEngine:
         if stump_points is None or not stump_points.is_valid():
             state.verdict = "REVIEW"
             state.verdict_reason = "Pad suspected but stump corridor not set (calibrate stumps)"
+            self._apply_confidence(state, stump_points)
+            return
+
+        if state.pad_sighted and not state.corridor_fits_pad:
+            state.verdict = "REVIEW"
+            state.verdict_reason = "Pad contact seen but stump corridor does not match this wicket"
             self._apply_confidence(state, stump_points)
             return
 

@@ -20,6 +20,7 @@ class AdvisoryPanel(QWidget):
         super().__init__(parent)
         self._status = QLabel("AI: Disabled")
         self._status.setStyleSheet("font-weight: bold;")
+        self._provider_name = "AI"
         self._cv_verdict = QLabel("CV verdict: —")
         self._confidence_bar = QProgressBar()
         self._confidence_bar.setRange(0, 100)
@@ -76,13 +77,20 @@ class AdvisoryPanel(QWidget):
             self._status.setText("AI: Disabled")
             self._status.setStyleSheet("font-weight: bold; color: #888;")
 
+    def set_provider_name(self, name: str) -> None:
+        self._provider_name = name or "AI"
+
     def set_provider_status(self, available: bool, label: str) -> None:
         color = "#2ecc71" if available else "#e74c3c"
-        self._status.setText(f"Ollama: {label}")
+        if "Grok key is missing" in label:
+            color = "#f39c12"
+        prefix = self._provider_name.capitalize() if self._provider_name != "AI" else "AI"
+        self._status.setText(f"{prefix}: {label}")
         self._status.setStyleSheet(f"font-weight: bold; color: {color};")
 
     def set_analyzing(self) -> None:
-        self._status.setText("Ollama: Analyzing…")
+        prefix = self._provider_name.capitalize() if self._provider_name != "AI" else "AI"
+        self._status.setText(f"{prefix}: Analyzing…")
         self._status.setStyleSheet("font-weight: bold; color: #f39c12;")
         self._ai_verdict.setText("AI recommendation: Analyzing…")
         self._ai_verdict.setStyleSheet("color: #f39c12; font-weight: bold;")

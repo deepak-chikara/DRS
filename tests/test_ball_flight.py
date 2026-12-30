@@ -189,6 +189,100 @@ def test_flight_follows_a_small_roll_after_the_ball_settles():
         assert abs(found[1] - expected[1]) <= 12
 
 
+def test_flight_does_not_leave_the_mat_ball_for_a_darker_shoe():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 36 + i * 16))
+    bx, by = positions[-1]
+    for i in range(1, 5):
+        positions.append((bx + i * 3, by - i * 3))
+    sx, sy = positions[-1]
+    for _ in range(8):
+        positions.append((sx, sy))
+    for i, (cx, cy) in enumerate(positions):
+        frame = _blank()
+        _paint_ball(frame, cx, cy, radius=5)
+        if i >= 12:
+            # A darker shoe lace sits beside the resting ball and shifts a little.
+            lace_x = cx + 28 + (i - 12)
+            frame[cy - 16 : cy - 6, lace_x : lace_x + 8] = (8, 8, 12)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, (cx, cy)))
+
+    late = [item for item in hits if item[0] >= 12]
+    assert len(late) >= 4
+    for _i, found, expected in late:
+        assert abs(found[0] - expected[0]) <= 12
+        assert abs(found[1] - expected[1]) <= 12
+
+
+def test_flight_follows_a_short_roll_after_the_rest_point_fades():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 36 + i * 16))
+    bx, by = positions[-1]
+    for i in range(1, 5):
+        positions.append((bx + i * 3, by - i * 3))
+    sx, sy = positions[-1]
+    for _ in range(6):
+        positions.append((sx, sy))
+    # The ball rolls a short way off the rest point and sits beside a shoe.
+    rolled = (sx - 8, sy + 10)
+    for _ in range(6):
+        positions.append(rolled)
+    for i, (cx, cy) in enumerate(positions):
+        frame = _blank()
+        _paint_ball(frame, cx, cy, radius=5)
+        if i >= 12:
+            frame[cy - 28 : cy - 8, cx + 22 : cx + 40] = (8, 8, 12)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, (cx, cy)))
+
+    late = [item for item in hits if item[0] >= len(positions) - 4]
+    assert len(late) >= 3
+    for _i, found, expected in late:
+        assert abs(found[0] - expected[0]) <= 12
+        assert abs(found[1] - expected[1]) <= 12
+
+
+def test_flight_follows_the_ball_when_a_shoe_covers_the_rest_point():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 36 + i * 16))
+    bx, by = positions[-1]
+    for i in range(1, 5):
+        positions.append((bx + i * 3, by - i * 3))
+    sx, sy = positions[-1]
+    for _ in range(6):
+        positions.append((sx, sy))
+    rolled = (sx - 18, sy + 8)
+    for _ in range(6):
+        positions.append(rolled)
+    for i, (cx, cy) in enumerate(positions):
+        frame = _blank()
+        _paint_ball(frame, cx, cy, radius=5)
+        if i >= 18:
+            # A wide shoe covers the old rest point. The ball is still beside it.
+            frame[sy - 16 : sy + 18, sx - 6 : sx + 22] = (28, 28, 34)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, (cx, cy)))
+
+    late = [item for item in hits if item[0] >= 18]
+    assert len(late) >= 4
+    for _i, found, expected in late:
+        assert abs(found[0] - expected[0]) <= 12
+        assert abs(found[1] - expected[1]) <= 12
+
+
 def test_flight_drops_when_a_shoe_covers_the_mat_ball():
     tracker = BallFlightTracker(use_yolo=False)
     hits = []
@@ -219,6 +313,128 @@ def test_flight_drops_when_a_shoe_covers_the_mat_ball():
     covered = [item for item in hits if item[0] >= cover_from + 1]
     assert covered
     assert all(item[1] is None for item in covered)
+
+
+def test_flight_recovers_a_bounce_that_jumps_past_the_gate():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 30 + i * 16))
+    # One blurred frame, then the ball is far down the pitch and sits.
+    bx, by = positions[-1]
+    positions.append(None)
+    rest = (bx + 8, min(220, by + 130))
+    for _ in range(10):
+        positions.append(rest)
+    for i, pos in enumerate(positions):
+        frame = _blank()
+        if pos is not None:
+            _paint_ball(frame, pos[0], pos[1], radius=5)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, pos))
+
+    late = [item for item in hits if item[0] >= 10 and item[2] is not None]
+    assert len(late) >= 6
+    for _i, found, expected in late:
+        assert abs(found[0] - expected[0]) <= 14
+        assert abs(found[1] - expected[1]) <= 14
+
+
+def test_flight_recovers_a_second_bounce_onto_the_mat():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 30 + i * 16))
+    # First pitch, then the ball is still and marked landed.
+    bx, by = positions[-1]
+    first = (bx + 6, by - 8)
+    for _ in range(3):
+        positions.append(first)
+    # A second bounce throws the ball onto the mat, then it sits.
+    rest = (first[0] + 10, min(220, first[1] + 120))
+    for _ in range(8):
+        positions.append(rest)
+    for i, (cx, cy) in enumerate(positions):
+        frame = _blank()
+        _paint_ball(frame, cx, cy, radius=5)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, (cx, cy)))
+
+    late = [item for item in hits if item[0] >= len(positions) - 6]
+    assert len(late) >= 4
+    for _i, found, expected in late:
+        assert abs(found[0] - expected[0]) <= 14
+        assert abs(found[1] - expected[1]) <= 14
+
+
+def test_flight_holds_a_resting_ball_after_the_pitch():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 36 + i * 16))
+    bx, by = positions[-1]
+    for i in range(1, 4):
+        positions.append((bx + i * 4, by - i * 5))
+    rest = positions[-1]
+    for _ in range(12):
+        positions.append(rest)
+    for i, (cx, cy) in enumerate(positions):
+        frame = _blank()
+        _paint_ball(frame, cx, cy, radius=5)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, (cx, cy)))
+
+    rest_hits = [item for item in hits if item[0] >= len(positions) - 10]
+    assert len(rest_hits) >= 8
+    for _i, found, expected in rest_hits:
+        assert abs(found[0] - expected[0]) <= 12
+        assert abs(found[1] - expected[1]) <= 12
+
+
+def test_flight_does_not_lock_onto_a_moving_pad():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = 0
+    for i in range(12):
+        frame = _blank()
+        # A pad-sized block moving as fast as a delivery is still not a ball.
+        x = 40 + i * 26
+        y = 50 + i * 16
+        frame[y : y + 36, x : x + 22] = (36, 36, 44)
+        if tracker.update(frame) is not None:
+            hits += 1
+    assert hits == 0
+
+
+def test_flight_does_not_jump_from_the_mat_onto_a_shirt():
+    tracker = BallFlightTracker(use_yolo=False)
+    hits = []
+    positions = []
+    for i in range(8):
+        positions.append((28 + i * 26, 36 + i * 16))
+    bx, by = positions[-1]
+    for i in range(1, 6):
+        positions.append((bx + i * 3, by - i * 4))
+    for i, (cx, cy) in enumerate(positions):
+        frame = _blank()
+        _paint_ball(frame, cx, cy, radius=5)
+        if i >= 8:
+            # A shirt-sized block moves above the resting ball.
+            frame[cy - 70 : cy - 28, cx - 18 : cx + 20] = (48, 40, 52)
+        found = tracker.update(frame)
+        if found is not None:
+            hits.append((i, found, (cx, cy)))
+
+    late = [item for item in hits if item[0] >= 8]
+    assert len(late) >= 3
+    for _i, found, expected in late:
+        assert abs(found[0] - expected[0]) <= 12
+        assert abs(found[1] - expected[1]) <= 12
 
 
 def test_flight_idle_frames_before_delivery_stay_empty():

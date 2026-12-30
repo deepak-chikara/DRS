@@ -140,7 +140,14 @@ def extract_trajectories_from_video(
         state.ball.x = result.ball_x
         state.ball.y = result.ball_y
         state.update_ball_diff()
-        events.process_frame(state, result.pitch_contours, result.batsman_contours)
+        events.process_frame(
+            state,
+            result.pitch_contours,
+            result.batsman_contours,
+            pad_sighting=result.pad_sighting,
+            stump_points=engine.stump_points,
+            frame_shape=frame.shape[:2],
+        )
 
         if result.ball_x != 0 or result.ball_y != 0:
             if events._delivery_in_progress(state):

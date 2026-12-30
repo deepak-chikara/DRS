@@ -7,13 +7,15 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from batsman import batsman_detect
 from drs.detectors.ball_flight import BallFlightTracker
+from drs.detectors.pad_detector import PadDetector, PadSighting, stump_points_fit_frame
 from drs.detectors.sightscreen import SightScreenTracker
 from drs.detectors.yolo_detector import Detection, YOLODetector
 from drs.fusion.calibration import StumpPoints
 from drs.tracking.kalman_ball import BallTracker
 from pitch import SURFACE_UNKNOWN, anchored_pitch_contour, detect_pitch_surface
+
+_ANALYSIS_SIDE = 960
 
 
 @dataclass
@@ -27,6 +29,11 @@ class HybridResult:
     yolo_person: Detection | None
     pitch_contours: list
     pitch_surface: str = SURFACE_UNKNOWN
+    pad_sighting: PadSighting | None = None
+    frame_index: int = -1
+    pitch_frame_index: int = -1
+    ball_frame_index: int = -1
+    pad_frame_index: int = -1
 
 
 def _ground_pitch(contours: list, frame_h: int) -> list:
@@ -42,6 +49,36 @@ def _ground_pitch(contours: list, frame_h: int) -> list:
         if center_y > frame_h * 0.40:
             kept.append(contour)
     return kept or contours
+
+
+def analysis_frame(img: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """One shrink of the current frame, shared by ball, pad, bat, and pitch."""
+    height, width = img.shape[:2]
+    long_side = max(height, width)
+    if long_side <= _ANALYSIS_SIDE:
+        return img, 1.0, 1.0
+    scale = _ANALYSIS_SIDE / float(long_side)
+    small = cv2.resize(
+        img,
+        (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+    return small, width / float(small.shape[1]), height / float(small.shape[0])
+
+
+def _scale_stumps(stump_points: StumpPoints | None, sx: float, sy: float) -> StumpPoints | None:
+    if stump_points is None:
+        return None
+
+    def _pt(point: tuple[int, int]) -> tuple[int, int]:
+        return int(round(point[0] * sx)), int(round(point[1] * sy))
+
+    return StumpPoints(
+        striker_off=_pt(stump_points.striker_off),
+        striker_leg=_pt(stump_points.striker_leg),
+        bowler_off=_pt(stump_points.bowler_off),
+        bowler_leg=_pt(stump_points.bowler_leg),
+    )
 
 
 def _scale_contours(contours: list, sx: float, sy: float) -> list:
@@ -81,6 +118,7 @@ class HybridDetector:
         self.pitch_cache_frames = max(1, pitch_cache_frames)
         self._sightscreen = SightScreenTracker()
         self._flight = BallFlightTracker()
+        self._pad = PadDetector(yolo_model=yolo_model, use_yolo=True)
         self.yolo = YOLODetector(yolo_model, yolo_ball_conf, yolo_person_conf) if detection_mode != "color" else None
         self.tracker = BallTracker()
         self._pitch_contours: list = []
@@ -100,6 +138,7 @@ class HybridDetector:
         self.tracker.reset()
         self._sightscreen.reset()
         self._flight.reset()
+        self._pad.reset()
 
     def update_hsv(self, hsv_values: dict) -> None:
         self.hsv_values = dict(hsv_values)
@@ -114,64 +153,83 @@ class HybridDetector:
         small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
         return small, w / sw, h / sh
 
-    def process(self, img: np.ndarray) -> HybridResult:
-        small, sx, sy = self._resize_for_detection(img)
+    def process(self, img: np.ndarray, frame_index: int = -1) -> HybridResult:
+        # Ball, pad, bat, and pitch all read this shrink of the current frame.
+        small, sx, sy = analysis_frame(img)
+        long_side = max(img.shape[:2])
+        scale = 1.0 if long_side <= _ANALYSIS_SIDE else (_ANALYSIS_SIDE / float(long_side))
 
-        # Full frame. The flight tracker shrinks internally and reads LAB lightness.
         # The HSV largest-blob rule is not used: it locked onto noise on these clips.
-        found = self._flight.update(img)
+        found = self._flight.update(img, small=small, scale=scale)
         if found is not None:
             color_x, color_y = found
         else:
             color_x, color_y = 0, 0
 
-        batsman_contours = _scale_contours(
-            batsman_detect(small, self.rgb_lower, self.rgb_upper, self.canny1, self.canny2),
-            sx,
-            sy,
+        pad_sighting = self._pad.detect(
+            img,
+            self._stump_points,
+            small=small,
+            sx=sx,
+            sy=sy,
+            frame_index=frame_index,
         )
+        batsman_contours = []
+        if pad_sighting.found and pad_sighting.pad_contour is not None:
+            batsman_contours.append(pad_sighting.pad_contour)
 
-        self._pitch_cache_counter += 1
-        if self._pitch_cache_counter >= self.pitch_cache_frames or not self._pitch_contours:
-            # Area limits are defined on the full frame. A shrunk frame needs the same limit scaled down.
-            area_scale = (small.shape[0] * small.shape[1]) / float(img.shape[0] * img.shape[1])
-            area_min = max(500, int(50000 * area_scale))
-            surface_contours, surface = detect_pitch_surface(small, area_min=area_min)
-            surface_contours = _ground_pitch(
+        # Pitch is measured on this same frame. A cached outline from an earlier
+        # frame would put the bounce test on a different picture from the ball.
+        area_scale = (small.shape[0] * small.shape[1]) / float(img.shape[0] * img.shape[1])
+        area_min = max(200, int(50000 * area_scale))
+        surface_contours, surface = detect_pitch_surface(small, area_min=area_min)
+        self._pitch_surface = surface
+        stumps = self._stump_points
+        small_stumps = None
+        if stumps is not None and stump_points_fit_frame(stumps, img.shape[1], img.shape[0]):
+            small_stumps = _scale_stumps(stumps, 1.0 / sx, 1.0 / sy)
+        if small_stumps is not None and small_stumps.is_valid():
+            anchored = anchored_pitch_contour(
+                small,
+                small_stumps,
+                surface_contours,
+                area_min=max(200, int(area_min * 0.15)),
+                surface=surface,
+            )
+            if anchored is not None:
+                self._pitch_contours = _scale_contours([anchored], sx, sy)
+            else:
+                self._pitch_contours = _ground_pitch(
+                    _scale_contours(surface_contours, sx, sy),
+                    img.shape[0],
+                )
+        else:
+            self._pitch_contours = _ground_pitch(
                 _scale_contours(surface_contours, sx, sy),
                 img.shape[0],
             )
-            self._pitch_surface = surface
-            stumps = self._stump_points
-            if stumps is not None and stumps.is_valid():
-                # Anchor on the full frame so stump rows are not lost to resize rounding.
-                anchored = anchored_pitch_contour(
-                    img,
-                    stumps,
-                    surface_contours,
-                    area_min=max(500, int(50000 * 0.15)),
-                )
-                self._pitch_contours = [anchored] if anchored is not None else surface_contours
-            else:
-                self._pitch_contours = surface_contours
-            self._pitch_cache_counter = 0
         pitch_contours = self._pitch_contours
 
         yolo_ball: Detection | None = None
         yolo_person: Detection | None = None
 
+        yolo_small, yolo_sx, yolo_sy = small, sx, sy
+        # Colour mode never runs this YOLO pass. Resizing the 8K frame for it
+        # only slowed playback.
+        if self.detection_mode in ("yolo", "hybrid") and self.detection_scale < 1.0:
+            yolo_small, yolo_sx, yolo_sy = self._resize_for_detection(img)
         if self.detection_mode in ("yolo", "hybrid") and self.yolo and self.yolo.available:
-            yolo_ball, yolo_person, _ = self.yolo.detect(small)
+            yolo_ball, yolo_person, _ = self.yolo.detect(yolo_small)
             if yolo_ball:
                 yolo_ball = Detection(
-                    int(yolo_ball.x * sx), int(yolo_ball.y * sy),
-                    int(yolo_ball.width * sx), int(yolo_ball.height * sy),
+                    int(yolo_ball.x * yolo_sx), int(yolo_ball.y * yolo_sy),
+                    int(yolo_ball.width * yolo_sx), int(yolo_ball.height * yolo_sy),
                     yolo_ball.confidence, yolo_ball.class_name,
                 )
             if yolo_person:
                 yolo_person = Detection(
-                    int(yolo_person.x * sx), int(yolo_person.y * sy),
-                    int(yolo_person.width * sx), int(yolo_person.height * sy),
+                    int(yolo_person.x * yolo_sx), int(yolo_person.y * yolo_sy),
+                    int(yolo_person.width * yolo_sx), int(yolo_person.height * yolo_sy),
                     yolo_person.confidence, yolo_person.class_name,
                 )
 
@@ -193,16 +251,17 @@ class HybridDetector:
         if ball_x != 0 or ball_y != 0:
             self.tracker.update(ball_x, ball_y)
 
-        if yolo_person and yolo_person.confidence >= 0.4:
-            h = yolo_person.height
-            w = yolo_person.width
-            x1 = yolo_person.x - w // 2
-            y1 = yolo_person.y - h // 2
-            person_contour = np.array(
-                [[[x1, y1]], [[x1 + w, y1]], [[x1 + w, y1 + h]], [[x1, y1 + h]]],
-                dtype=np.int32,
+        if pad_sighting.found and pad_sighting.batsman_box is not None:
+            bx, by, bw, bh = pad_sighting.batsman_box
+            yolo_person = Detection(
+                bx + bw // 2,
+                by + bh // 2,
+                bw,
+                bh,
+                pad_sighting.confidence,
+                "person",
+                source=pad_sighting.source,
             )
-            batsman_contours = [person_contour] + list(batsman_contours)
 
         return HybridResult(
             ball_x=ball_x,
@@ -214,4 +273,9 @@ class HybridDetector:
             yolo_person=yolo_person,
             pitch_contours=pitch_contours,
             pitch_surface=self._pitch_surface,
+            pad_sighting=pad_sighting,
+            frame_index=frame_index,
+            pitch_frame_index=frame_index,
+            ball_frame_index=frame_index,
+            pad_frame_index=frame_index,
         )

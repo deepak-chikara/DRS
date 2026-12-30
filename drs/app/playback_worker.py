@@ -206,7 +206,7 @@ class PlaybackWorker(QThread):
         frame, read_ok = self.engine.read_frame(self.playback)
         if not read_ok or frame is None:
             return
-        display = self.engine.process_frame(frame)
+        display = self.engine.process_frame(frame, frame_index=last_pos)
         self.engine.push_buffer(frame, display)
         self.frame_ready.emit(display)
         self._last_processed_pos = last_pos
@@ -264,7 +264,8 @@ class PlaybackWorker(QThread):
             self._update_total(pb.frame_pos)
             if not self.engine.is_live:
                 self.engine.notify_frame_position(pb.frame_pos)
-            display = self.engine.process_frame(frame)
+            live_index = None if self.engine.is_live else pb.frame_pos
+            display = self.engine.process_frame(frame, frame_index=live_index)
             self.engine.push_buffer(frame, display)
             self.frame_ready.emit(display)
             self._last_processed_pos = pb.frame_pos
@@ -369,7 +370,7 @@ class PlaybackWorker(QThread):
         clip_path: str | None = None,
         *,
         manual: bool = False,
-        live: bool = False,
+        live: bool | None = None,
         finished: bool = False,
     ) -> bool:
         if not self.engine.config.ai_enabled:
@@ -385,15 +386,20 @@ class PlaybackWorker(QThread):
             stump_points=self.engine.stump_points,
             clip_path=clip_path,
             manual=manual or finished,
-            live=live,
+            live=self.engine.is_live if live is None else (live and self.engine.is_live),
             finished=finished,
+            in_progress=not finished,
+            frame_index=self.engine.current_frame_index,
+            ball_frame_index=self.engine.ball_frame_index,
+            pad_frame_index=self.engine.pad_frame_index,
+            pitch_frame_index=self.engine.pitch_frame_index,
         )
         if evidence is None:
             return False
         st.ai_pending = True
         self.delivery_evidence_ready.emit({
             "evidence": evidence,
-            "force": manual or live,
+            "force": manual or not finished,
         })
         return True
 
@@ -442,7 +448,7 @@ class PlaybackWorker(QThread):
         elif traj >= self._last_ai_traj_count + 2 and ball_visible:
             should_emit = True
 
-        if should_emit and self._emit_delivery_evidence(live=True):
+        if should_emit and self._emit_delivery_evidence(live=self.engine.is_live):
             self._last_ai_emit_time = now
             self._last_ai_traj_count = traj
             self._ai_pending_since = now

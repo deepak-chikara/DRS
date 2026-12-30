@@ -58,7 +58,9 @@ class AdvisoryWorker(QThread):
             self._check_only = False
             self._mutex.unlock()
             available = self._service.is_available()
-            label = "Connected" if available else "Offline — start Ollama (ollama serve)"
+            label = getattr(self._service, "status_label", None)
+            if not label:
+                label = "Connected" if available else "Offline"
             self.provider_status.emit(available, label)
             # Fall through — process any queued analyze request
 

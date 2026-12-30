@@ -22,6 +22,7 @@ _LOCK_POINTS = 4
 _LOCK_TRAVEL = 78.0
 _LOCK_DARK = 26.0
 _COAST_FRAMES = 2
+_LOCKED_COAST = 2
 _NEW_FLIGHT_DARK = 36.0
 _HOLD_DARK = 14.0
 _LANDED_DARK = 4.0
@@ -31,6 +32,14 @@ _LANDED_AREA = 200.0
 _LANDED_SIDE = 26
 _LANDED_COMPACT = 28
 _LANDED_DRIFT = 9.0
+_BOUNCE_GATE = 140.0
+_BOUNCE_TRAVEL = 80.0
+_LAND_GATE = 44.0
+_ISOLATED_FILL = 0.40
+_FLIGHT_WIDTH = 36
+_REACQUIRE_WIDTH = 18
+_ROLL_RADIUS = 56
+_ROLL_CONTRAST_GAIN = 8.0
 
 
 class _Track:
@@ -41,7 +50,9 @@ class _Track:
         self.locked = False
         self.landed = False
         self.settled: tuple[int, int] | None = None
+        self.approach = (0.0, 0.0)
         self.seen = 1
+        self.ball_like = [True]
 
     @property
     def last(self) -> tuple[int, int]:
@@ -62,6 +73,10 @@ class _Track:
             return float(self.last[0]), float(self.last[1])
         vx, vy = self.velocity()
         ahead = self.missed + 1
+        # A bounce throws the ball off the flight line. After a miss, search
+        # from the last sighting instead of flying past the pitch.
+        if self.locked and self.missed > 0:
+            return float(self.last[0]), float(self.last[1])
         return self.last[0] + vx * ahead, self.last[1] + vy * ahead
 
     def location(self) -> tuple[float, float]:
@@ -98,6 +113,8 @@ class _Track:
         if self.travel() < _LOCK_TRAVEL:
             return False
         if self.median_dark() < _LOCK_DARK:
+            return False
+        if sum(1 for flag in self.ball_like[-4:] if flag) < 3:
             return False
         for i in range(1, len(recent)):
             ax, ay, al = recent[i - 1]
@@ -169,10 +186,19 @@ class BallFlightTracker:
         self._cooldown = 0
         self._delivered = False
 
-    def update(self, frame: np.ndarray) -> tuple[int, int] | None:
+    def update(
+        self,
+        frame: np.ndarray,
+        *,
+        small: np.ndarray | None = None,
+        scale: float | None = None,
+    ) -> tuple[int, int] | None:
         if frame is None:
             return None
-        small, scale = _shrink(frame)
+        if small is None:
+            small, scale = _shrink(frame)
+        elif scale is None:
+            scale = small.shape[0] / float(frame.shape[0]) if frame.shape[0] else 1.0
         gray = _lightness(small)
         if self._prev is None or self._prev.shape != gray.shape:
             self._prev = gray
@@ -193,6 +219,14 @@ class BallFlightTracker:
         if self._cooldown > 0:
             self._cooldown -= 1
         if self._focus is None:
+            return None
+        # A missed landed point that is no longer the ball must not stay marked
+        # on the pad or the mat while the track waits for the bounce.
+        if (
+            self._focus.landed
+            and self._focus.missed > 0
+            and not _isolated_ball(gray, int(self._focus.last[0]), int(self._focus.last[1]), flying=False)
+        ):
             return None
         x, y = self._focus.location()
         height, width = gray.shape
@@ -263,60 +297,146 @@ class BallFlightTracker:
                 gate = 80.0
             elif track.locked:
                 gate = min(72.0, max(32.0, speed * 1.45 + 14.0))
+                if track.landed:
+                    # The first pitch can still throw the ball onto the mat.
+                    # Keep the bounce reach until that rest has settled.
+                    gate = _LAND_GATE if track.settled is not None else _BOUNCE_GATE
+                elif track.missed > 0 or track.pitch_ready():
+                    # Open the bounce window only after the flight slows or
+                    # drops a frame. Travel alone is still the delivery, and a
+                    # wide gate then jumps onto a pad or shoe.
+                    gate = _BOUNCE_GATE
             else:
                 gate = max(30.0, min(74.0, speed * 0.75 + 18.0))
             if track.locked and track.landed:
                 # Stay on the rest point while that spot is still the ball.
                 # Follow a short roll only after the rest point itself fades.
-                anchor = track.settled if track.settled is not None else track.last
-                held = _hold_landed(gray, anchor)
-                if held is not None and track.settled is not None:
-                    drift = math.hypot(held[0] - track.settled[0], held[1] - track.settled[1])
-                    if drift > _LANDED_DRIFT:
-                        held = None
+                # After a miss, the old pad point can look dark again. Do not
+                # snap back onto it; look for the ball that left.
+                if track.settled is not None:
+                    held = None if track.missed > 0 else _hold_settled(gray, track.last)
+                    if held is not None:
+                        rolled = _follow_roll(gray, prev, held)
+                        if rolled is not None:
+                            held = rolled
+                        track.settled = (int(held[0]), int(held[1]))
+                        self._append(track, held, gray)
+                        continue
+                    # A shoe over the old rest point stays dark and wide. The
+                    # ball can still be a compact spot beside it. Look away
+                    # only for that compact ball, not for the shoe edge.
+                    faded = (
+                        track.missed == 0
+                        and _local_contrast(gray, int(track.last[0]), int(track.last[1]))
+                        < _LANDED_CONTRAST
+                    )
+                    covered = (
+                        track.missed == 0
+                        and _blob_width(gray, int(track.last[0]), int(track.last[1]))
+                        >= _LANDED_COMPACT
+                    )
+                    if faded or covered or track.missed > 0:
+                        recovered = self._recover_landed(track, blobs, unused, gray, prev)
+                        blob = None
+                        blob_i = None
+                        if recovered is not None and _reacquire_ok(recovered[0], gray):
+                            blob, blob_i = recovered
+                        else:
+                            # A motion blob can sit on the ball and still be a
+                            # little wide. The compact spot beside the old rest
+                            # point is the ball that rolled.
+                            sought = _seek_nearest_landed(gray, track.last, radius=int(_LAND_GATE))
+                            if (
+                                sought is not None
+                                and _reacquire_ok(sought, gray)
+                                and math.hypot(sought[0] - track.last[0], sought[1] - track.last[1])
+                                <= _LAND_GATE
+                            ):
+                                blob = sought
+                        if blob is not None:
+                            if blob_i is not None:
+                                unused.remove(blob_i)
+                            track.settled = (int(blob[0]), int(blob[1]))
+                            self._append(track, blob, gray)
+                            continue
+                    # One faded frame is not the end of the delivery. Coast
+                    # briefly so the next frame can pick the ball up again.
+                    track.missed += 1
+                    continue
+                anchor = track.last
+                held = None if track.missed > 0 else _hold_landed(gray, anchor)
                 if held is not None:
-                    self._append(track, held, gray.shape[1])
-                else:
-                    # A shoe, pad, or bat is wider than the ball. Do not coast
-                    # the old mark onto that body after the ball is gone.
-                    width = _blob_width(gray, int(anchor[0]), int(anchor[1]))
-                    contrast = _local_contrast(gray, int(anchor[0]), int(anchor[1]))
-                    if width >= _LANDED_COMPACT or contrast < _LANDED_CONTRAST:
-                        track.missed = _COAST_FRAMES + 1
-                    else:
-                        track.missed += 1
-                continue
+                    self._append(track, held, gray)
+                    continue
+                # Before the rest has settled, the ball may still be bouncing
+                # farther than a short roll.
+                gate = _BOUNCE_GATE
             best_i = None
             best_d = gate
             min_d = 0.0 if track.locked else 10.0
             for i in unused:
+                if track.landed and not _continues_bounce(track, blobs[i]):
+                    continue
+                if track.locked and not track.landed and not track.pitch_ready():
+                    if not _follows_flight(track, blobs[i]):
+                        continue
                 dist = math.hypot(blobs[i][0] - px, blobs[i][1] - py)
                 if min_d <= dist < best_d:
                     best_d = dist
                     best_i = i
             taken = False
-            if best_i is not None and track.locked and not _holdable(
+            if best_i is not None and track.locked and not _accept_locked(
                 blobs[best_i], gray, landed=track.landed
+            ):
+                best_i = None
+            if (
+                best_i is not None
+                and track.locked
+                and track.landed
+                and not _compact_ball(gray, blobs[best_i][0], blobs[best_i][1])
+            ):
+                best_i = None
+            if (
+                best_i is not None
+                and track.locked
+                and track.landed
+                and (track.missed > 0 or track.settled is not None)
+                and not _reacquire_ok(blobs[best_i], gray)
             ):
                 best_i = None
             if best_i is None and track.seen >= 2:
                 if track.landed:
+                    land_radius = int(_LAND_GATE if track.settled is not None else _BOUNCE_GATE)
                     sought = _seek_local(
-                        gray, prev, track.last, radius=_LANDED_RADIUS, min_dark=_LANDED_DARK
+                        gray, prev, track.last, radius=land_radius, min_dark=_LANDED_DARK
                     )
                 else:
-                    sought = _seek_local(gray, prev, (px, py), radius=46 if track.locked else 36)
+                    radius = 46 if track.locked else 36
+                    if track.locked and (track.missed > 0 or track.pitch_ready()):
+                        radius = int(_BOUNCE_GATE)
+                    sought = _seek_local(gray, prev, (px, py), radius=radius)
                     if sought is None and track.locked:
-                        sought = _seek_local(gray, prev, track.last, radius=40)
-                if sought is not None and self._seek_ok(track, sought, gray):
+                        sought = _seek_local(gray, prev, track.last, radius=max(40, radius))
+                if (
+                    sought is not None
+                    and self._seek_ok(track, sought, gray)
+                    and (not track.landed or _continues_bounce(track, sought))
+                    and (
+                        not (track.landed and track.missed > 0)
+                        or _reacquire_ok(sought, gray)
+                    )
+                ):
                     step = math.hypot(sought[0] - track.last[0], sought[1] - track.last[1])
                     if track.landed:
-                        slow_ok = step <= _LANDED_RADIUS
+                        land_reach = _LAND_GATE if track.settled is not None else _BOUNCE_GATE
+                        slow_ok = step <= land_reach
                     else:
-                        slow_ok = track.locked and step <= 72
+                        slow_ok = track.locked and step <= (
+                            _BOUNCE_GATE if track.missed > 0 or track.pitch_ready() else 72
+                        )
                     fast_ok = (not track.locked) and _MIN_STEP <= step <= _MAX_STEP
                     if slow_ok or fast_ok:
-                        self._append(track, sought, gray.shape[1])
+                        self._append(track, sought, gray)
                         taken = True
             if not taken and best_i is None and track.locked:
                 recovered = self._recover_landed(track, blobs, unused, gray, prev)
@@ -324,45 +444,65 @@ class BallFlightTracker:
                     blob, blob_i = recovered
                     if blob_i is not None:
                         unused.remove(blob_i)
-                    self._append(track, blob, gray.shape[1])
+                    self._append(track, blob, gray)
                     taken = True
             if not taken:
                 if best_i is None:
-                    track.missed += 1
+                    covered = (
+                        track.locked
+                        and track.landed
+                        and track.settled is not None
+                        and _blob_width(gray, int(track.last[0]), int(track.last[1])) >= _LANDED_COMPACT
+                    )
+                    track.missed = _LOCKED_COAST + 1 if covered else track.missed + 1
                 else:
                     unused.remove(best_i)
-                    self._append(track, blobs[best_i], gray.shape[1])
+                    self._append(track, blobs[best_i], gray)
         kept: list[_Track] = []
         for track in self._tracks:
-            limit = _COAST_FRAMES if track.locked else 1
+            limit = _LOCKED_COAST if track.locked else 1
             if track.missed <= limit:
                 kept.append(track)
         self._tracks = kept
         if self._focus is not None and self._focus not in self._tracks:
             self._drop_focus()
         for i in unused:
-            self._tracks.append(_Track((blobs[i][0], blobs[i][1]), blobs[i][2]))
+            track = _Track((blobs[i][0], blobs[i][1]), blobs[i][2])
+            track.ball_like = [_isolated_ball(gray, blobs[i][0], blobs[i][1], flying=True)]
+            self._tracks.append(track)
 
-    def _append(self, track: _Track, blob: tuple[int, int, float, float], width: int) -> None:
+    def _append(self, track: _Track, blob: tuple[int, int, float, float], gray: np.ndarray) -> None:
+        width = gray.shape[1]
         # Check the flight before this point. A reverse can make the latest
         # step look fast again, even though the ball has already pitched.
         was_ready = track.pitch_ready()
+        gap = track.missed
+        incoming = track.velocity()
         track.points.append((int(blob[0]), int(blob[1])))
         track.darker.append(float(blob[2]))
+        track.ball_like.append(
+            _isolated_ball(gray, int(blob[0]), int(blob[1]), flying=not track.landed)
+        )
         track.missed = 0
         track.seen += 1
         if len(track.points) > 18:
             track.points = track.points[-18:]
             track.darker = track.darker[-18:]
+            track.ball_like = track.ball_like[-18:]
         if not track.locked and track.confirmed(width):
             track.locked = True
         if track.locked and len(track.points) >= 2:
             dx = track.points[-1][0] - track.points[-2][0]
             dy = track.points[-1][1] - track.points[-2][1]
-            slowed = math.hypot(dx, dy) < _MIN_STEP
+            step = math.hypot(dx, dy)
+            slowed = step < _MIN_STEP
             # A bounce can reverse while the ball is still flying. After the
             # flight has already slowed, a reverse or a slow step is the pitch.
-            if slowed or (was_ready and track.slowed_or_turned()):
+            # A recovered bounce can also jump farther than a flight step.
+            bounced = step > _MAX_STEP or (was_ready and step > 48.0) or (gap > 0 and step > 48.0)
+            if slowed or bounced or (was_ready and track.slowed_or_turned()):
+                if not track.landed:
+                    track.approach = incoming
                 track.landed = True
         if track.landed and track.settled is None and len(track.points) >= 4:
             recent = track.points[-4:]
@@ -378,7 +518,7 @@ class BallFlightTracker:
     ) -> bool:
         if not track.locked:
             return True
-        if _holdable(sought, gray, landed=track.landed):
+        if _accept_locked(sought, gray, landed=track.landed):
             return True
         if track.landed:
             return False
@@ -391,7 +531,12 @@ class BallFlightTracker:
         if step < _MIN_STEP or speed < 8:
             return False
         align = (vx * dx + vy * dy) / (speed * step)
-        return align > 0.55 and sought[2] >= 8.0 and sought[3] <= 720.0
+        return (
+            align > 0.55
+            and sought[2] >= 8.0
+            and sought[3] <= 720.0
+            and _isolated_ball(gray, int(sought[0]), int(sought[1]), flying=True)
+        )
 
     def _recover_landed(
         self,
@@ -402,39 +547,60 @@ class BallFlightTracker:
         prev: np.ndarray,
     ) -> tuple[tuple[int, int, float, float], int | None] | None:
         """After a pitch the ball can slow, reverse, or sit on the mat."""
+        bounce = track.landed or track.pitch_ready() or track.missed > 0 or track.travel() >= _BOUNCE_TRAVEL
+        if track.landed:
+            # A pitched ball can still bounce once more onto the mat. After it
+            # has settled, stay inside a short roll so a shoe is not taken.
+            reach = _LAND_GATE if track.settled is not None else _BOUNCE_GATE
+        else:
+            reach = _BOUNCE_GATE if bounce else 48.0
         best_i = None
-        best_d = 48.0
+        best_d = reach
         for i in unused:
             dist = math.hypot(blobs[i][0] - track.last[0], blobs[i][1] - track.last[1])
-            if track.landed or track.pitch_ready():
-                hold = _holdable(blobs[i], gray, landed=track.landed, faint=not track.landed)
+            if track.landed or track.pitch_ready() or bounce:
+                hold = _accept_locked(blobs[i], gray, landed=track.landed, faint=not track.landed)
             else:
-                hold = _holdable(blobs[i], gray, landed=False)
-            if dist < best_d and hold:
+                hold = _accept_locked(blobs[i], gray, landed=False)
+            if track.landed and (track.missed > 0 or track.settled is not None):
+                hold = hold and _reacquire_ok(blobs[i], gray)
+            if dist < best_d and hold and (not track.landed or _continues_bounce(track, blobs[i])):
                 best_d = dist
                 best_i = i
-        if best_i is not None and _pitch_candidate(track, blobs[best_i]):
-            if track.landed and not _holdable(blobs[best_i], gray, landed=True):
+        if best_i is not None and _pitch_candidate(track, blobs[best_i], reach=reach):
+            if track.landed and not _accept_locked(blobs[best_i], gray, landed=True):
                 best_i = None
             else:
                 return blobs[best_i], best_i
-        min_dark = _LANDED_DARK if (track.landed or track.pitch_ready()) else _HOLD_DARK
-        sought = _seek_local(gray, prev, track.last, radius=40, min_dark=min_dark)
-        if sought is not None and _pitch_candidate(track, sought):
+        min_dark = _LANDED_DARK if (track.landed or track.pitch_ready() or bounce) else _HOLD_DARK
+        sought = _seek_local(gray, prev, track.last, radius=int(reach), min_dark=min_dark)
+        if (
+            sought is not None
+            and _pitch_candidate(track, sought, reach=reach)
+            and (not track.landed or _continues_bounce(track, sought))
+        ):
             if track.landed:
-                ok = _holdable(sought, gray, landed=True)
-            elif track.pitch_ready():
-                ok = _holdable(sought, gray, faint=True)
+                ok = _accept_locked(sought, gray, landed=True)
+                if track.missed > 0 or track.settled is not None:
+                    ok = ok and _reacquire_ok(sought, gray)
+            elif track.pitch_ready() or bounce:
+                ok = _accept_locked(sought, gray, faint=True)
             else:
-                ok = _holdable(sought, gray, landed=False)
+                ok = _accept_locked(sought, gray, landed=False)
             if ok:
                 return sought, None
         # A slowed or reversed ball can sit still on the mat. Motion then
         # disappears, but the ball is still a small dark spot near the last point.
         # Do not use that hold during a fast flight: crease marks look the same.
-        if track.landed or track.pitch_ready():
-            sought = _seek_landed(gray, track.last)
-            if sought is not None and _pitch_candidate(track, sought):
+        if track.landed or track.pitch_ready() or (bounce and track.missed > 0):
+            sought = _seek_landed(gray, track.last, radius=int(reach) if bounce else _LANDED_RADIUS)
+            if (
+                sought is not None
+                and _pitch_candidate(track, sought, reach=reach)
+                and _continues_bounce(track, sought)
+                and _isolated_ball(gray, sought[0], sought[1], flying=False)
+                and (track.missed == 0 or _reacquire_ok(sought, gray))
+            ):
                 return sought, None
         return None
 
@@ -454,7 +620,8 @@ class BallFlightTracker:
             )
             # A pitched ball slows, turns, and sits closer to the mat. Those
             # are still the same delivery. Drop only after the ball is gone.
-            if self._focus.missed > _COAST_FRAMES or faded or stalled:
+            coast = _LOCKED_COAST if self._focus.locked else _COAST_FRAMES
+            if self._focus.missed > coast or faded or stalled:
                 self._drop_focus()
             else:
                 return
@@ -611,6 +778,32 @@ def _darkest_in_contour(
     return int(xx) + x0 + _x, int(yy) + y0 + _y
 
 
+def _hold_settled(
+    gray: np.ndarray,
+    last: tuple[int, int],
+) -> tuple[int, int, float, float] | None:
+    """Keep a resting ball while its centre is still a compact dark spot.
+
+    A shoe beside the ball can fill the neighbourhood, so the spot fails the
+    open-mat isolation test even though the ball is still visible. Stay on that
+    centre while it remains dark and compact. Do not jump to the shoe.
+    """
+    cx, cy = int(last[0]), int(last[1])
+    contrast = _local_contrast(gray, cx, cy)
+    width = _blob_width(gray, cx, cy)
+    if contrast < _LANDED_CONTRAST or width >= _LANDED_COMPACT:
+        return None
+    sought = _seek_landed(gray, (cx, cy), radius=6)
+    if (
+        sought is not None
+        and math.hypot(sought[0] - cx, sought[1] - cy) <= 6
+        and _blob_width(gray, int(sought[0]), int(sought[1])) < _LANDED_COMPACT
+        and _local_contrast(gray, int(sought[0]), int(sought[1])) >= contrast
+    ):
+        return sought
+    return cx, cy, contrast, 16.0
+
+
 def _hold_landed(
     gray: np.ndarray,
     last: tuple[int, int],
@@ -623,23 +816,100 @@ def _hold_landed(
     contrast = _local_contrast(gray, int(last[0]), int(last[1]))
     width = _blob_width(gray, int(last[0]), int(last[1]))
     # A bat, pad, or shoe is a wider dark body. The ball stays a compact spot.
-    if width >= _LANDED_COMPACT:
-        return None
+    if width >= _LANDED_COMPACT or not _isolated_ball(gray, int(last[0]), int(last[1]), flying=False):
+        sought = _seek_landed(gray, last, radius=14)
+        if sought is None or not _isolated_ball(gray, sought[0], sought[1], flying=False):
+            return None
+        return sought
     # The ball on the mat barely moves. A shoe or pad a few pixels away is darker,
     # so stay on the spot already held while it is still a dark ball.
     if contrast >= _LANDED_CONTRAST:
         sought = _seek_landed(gray, last, radius=8)
-        if sought is not None and _compact_ball(gray, sought[0], sought[1]):
+        if sought is not None and _isolated_ball(gray, sought[0], sought[1], flying=False):
             return sought
         return int(last[0]), int(last[1]), contrast, 16.0
     sought = _seek_landed(gray, last, radius=14)
-    if sought is None or not _compact_ball(gray, sought[0], sought[1]):
+    if sought is None or not _isolated_ball(gray, sought[0], sought[1], flying=False):
         return None
     return sought
 
 
 def _compact_ball(gray: np.ndarray, cx: int, cy: int) -> bool:
     return _blob_width(gray, int(cx), int(cy)) < _LANDED_COMPACT
+
+
+def _dark_fill(gray: np.ndarray, cx: int, cy: int, rad: int = 18) -> float:
+    """Share of a neighbourhood that is darker than the local median.
+
+    A ball is a small dark spot, so only a little of the window is dark.
+    A pad, shirt, shoe, or curtain fold fills much more of the same window.
+    """
+    height, width = gray.shape
+    y0, y1 = max(0, cy - rad), min(height, cy + rad + 1)
+    x0, x1 = max(0, cx - rad), min(width, cx + rad + 1)
+    patch = gray[y0:y1, x0:x1]
+    if patch.size == 0:
+        return 1.0
+    median = float(np.median(patch))
+    return float((patch < median - 10).mean())
+
+
+def _isolated_ball(gray: np.ndarray, cx: int, cy: int, flying: bool = False) -> bool:
+    """True when this point is a small separate dark spot, not a body or fold."""
+    width = _blob_width(gray, int(cx), int(cy))
+    limit = _FLIGHT_WIDTH if flying else _LANDED_COMPACT
+    if width >= limit:
+        return False
+    if _dark_fill(gray, int(cx), int(cy)) > _ISOLATED_FILL:
+        return False
+    contrast = _local_contrast(gray, int(cx), int(cy))
+    if flying:
+        return contrast >= 3.0 or width <= 14
+    return contrast >= _LANDED_CONTRAST
+
+
+def _follow_roll(
+    gray: np.ndarray,
+    prev: np.ndarray,
+    held: tuple[int, int, float, float],
+) -> tuple[int, int, float, float] | None:
+    """Follow the ball if it rolls off a rest point that a shoe then covers.
+
+    A shoe edge can look like a small dark spot, but it is not darker than the
+    ball that just rolled away. Stay put unless the moving spot is clearly the ball.
+    """
+    held_contrast = _local_contrast(gray, int(held[0]), int(held[1]))
+    held_width = _blob_width(gray, int(held[0]), int(held[1]))
+    # The rest point is still the ball. A darker shoe lace beside it is not a roll.
+    if held_contrast >= _LANDED_CONTRAST and held_width < _LANDED_COMPACT:
+        return None
+    sought = _seek_local(gray, prev, (held[0], held[1]), radius=_ROLL_RADIUS, min_dark=_LANDED_DARK)
+    if sought is None or not _reacquire_ok(sought, gray):
+        return None
+    dist = math.hypot(sought[0] - held[0], sought[1] - held[1])
+    if dist < 16.0 or dist > float(_ROLL_RADIUS):
+        return None
+    if _local_contrast(gray, int(sought[0]), int(sought[1])) < held_contrast + _ROLL_CONTRAST_GAIN:
+        return None
+    return sought
+
+
+def _reacquire_ok(blob: tuple[int, int, float, float], gray: np.ndarray) -> bool:
+    """After the ball leaves a pad, only a compact spot can be the ball again."""
+    if not _accept_locked(blob, gray, landed=True):
+        return False
+    return _blob_width(gray, int(blob[0]), int(blob[1])) <= _REACQUIRE_WIDTH
+
+
+def _accept_locked(
+    blob: tuple[int, int, float, float],
+    gray: np.ndarray,
+    landed: bool = False,
+    faint: bool = False,
+) -> bool:
+    if not _holdable(blob, gray, landed=landed, faint=faint):
+        return False
+    return _isolated_ball(gray, int(blob[0]), int(blob[1]), flying=not landed)
 
 
 def _blob_width(gray: np.ndarray, cx: int, cy: int) -> int:
@@ -708,11 +978,66 @@ def _seek_landed(
         contrast = _local_contrast(gray, cx, cy)
         if contrast < _LANDED_CONTRAST:
             continue
+        if not _isolated_ball(gray, cx, cy, flying=False):
+            continue
         # Stay with the ball already in hand. A farther pad seam can be darker.
         score = contrast - dist * 1.15
         if score > best_score:
             best_score = score
             best = (cx, cy, contrast, float(area))
+    return best
+
+
+def _seek_nearest_landed(
+    gray: np.ndarray,
+    last: tuple[int, int],
+    radius: int,
+) -> tuple[int, int, float, float] | None:
+    """Find the nearest compact ball after the rest point is covered or fades.
+
+    The usual landed seek prefers a darker nearby mark. After a short roll the
+    ball can sit far enough that the darkness score rejects it. Take the nearest
+    isolated spot instead, and ignore a wide shoe.
+    """
+    height, width = gray.shape
+    x0 = max(0, int(last[0]) - radius)
+    y0 = max(0, int(last[1]) - radius)
+    x1 = min(width, int(last[0]) + radius + 1)
+    y1 = min(height, int(last[1]) + radius + 1)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    patch = gray[y0:y1, x0:x1]
+    blur = cv2.GaussianBlur(patch, (11, 11), 0)
+    dark = cv2.subtract(blur, patch)
+    _, mask = cv2.threshold(dark, 6, 255, cv2.THRESH_BINARY)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best: tuple[int, int, float, float] | None = None
+    best_d = float(radius) + 1.0
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if area < 4 or area > _LANDED_AREA:
+            continue
+        _x, _y, box_w, box_h = cv2.boundingRect(contour)
+        if max(box_w, box_h) > _LANDED_SIDE or min(box_w, box_h) < 2:
+            continue
+        moments = cv2.moments(contour)
+        if moments["m00"] == 0:
+            continue
+        cx = int(moments["m10"] / moments["m00"]) + x0
+        cy = int(moments["m01"] / moments["m00"]) + y0
+        dist = math.hypot(cx - last[0], cy - last[1])
+        if dist > radius or dist >= best_d:
+            continue
+        contrast = _local_contrast(gray, cx, cy)
+        if contrast < _LANDED_CONTRAST:
+            continue
+        if not _isolated_ball(gray, cx, cy, flying=False):
+            continue
+        if _blob_width(gray, cx, cy) > _REACQUIRE_WIDTH:
+            continue
+        best_d = dist
+        best = (cx, cy, contrast, float(area))
     return best
 
 
@@ -729,12 +1054,51 @@ def _local_contrast(gray: np.ndarray, cx: int, cy: int) -> float:
     return float(ring.mean()) - float(patch.mean())
 
 
-def _pitch_candidate(track: _Track, blob: tuple[int, int, float, float]) -> bool:
+def _follows_flight(track: _Track, blob: tuple[int, int, float, float] | tuple[int, int]) -> bool:
+    """A locked flight stays on its line. A pad or shoe beside the ball is a jump."""
+    vx, vy = track.velocity()
+    speed = math.hypot(vx, vy)
+    dx = blob[0] - track.last[0]
+    dy = blob[1] - track.last[1]
+    step = math.hypot(dx, dy)
+    if speed < 8.0 or step < 8.0:
+        return True
+    align = (vx * dx + vy * dy) / (speed * step)
+    return align >= 0.35
+
+
+def _continues_bounce(track: _Track, blob: tuple[int, int, float, float] | tuple[int, int]) -> bool:
+    """A second bounce may travel on. It must not jump back onto the bat or shirt."""
+    if not track.landed or track.settled is not None:
+        return True
+    dx = blob[0] - track.last[0]
+    dy = blob[1] - track.last[1]
+    if math.hypot(dx, dy) <= _LAND_GATE:
+        return True
+    ax, ay = track.approach
+    if abs(ay) >= abs(ax) and abs(ay) >= 4:
+        if ay > 0 and dy < -16:
+            return False
+        if ay < 0 and dy > 16:
+            return False
+    elif abs(ax) >= 4:
+        if ax > 0 and dx < -16:
+            return False
+        if ax < 0 and dx > 16:
+            return False
+    return True
+
+
+def _pitch_candidate(
+    track: _Track,
+    blob: tuple[int, int, float, float],
+    reach: float = 48.0,
+) -> bool:
     """A mid-flight miss must not snap onto a nearby mark. A pitch can reverse or slow."""
     dx = blob[0] - track.last[0]
     dy = blob[1] - track.last[1]
     step = math.hypot(dx, dy)
-    if step > 48:
+    if step > reach:
         return False
     if track.landed:
         return True
@@ -759,12 +1123,16 @@ def _holdable(
     """A landed ball can fade. A pad, shirt, or shoe is larger or barely darker."""
     if not landed and not faint:
         return blob[2] >= _HOLD_DARK and blob[3] <= 720.0
-    if blob[3] > 280.0:
+    if blob[3] > 720.0:
         return False
     if landed and gray is not None:
         # Once the ball is on the mat, a pad edge can still change. The ball
         # stays a compact dark spot against the mat.
-        return _local_contrast(gray, int(blob[0]), int(blob[1])) >= _LANDED_CONTRAST
+        if _local_contrast(gray, int(blob[0]), int(blob[1])) >= _LANDED_CONTRAST:
+            return True
+        # Against the pad the mat contrast can fail while the ball is still
+        # a small moving spot.
+        return blob[2] >= _HOLD_DARK and blob[3] <= 280.0
     # The first pitched frame can be faint in both motion and contrast.
     return blob[2] >= _LANDED_DARK
 

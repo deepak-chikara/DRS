@@ -77,7 +77,10 @@ class DRSPipeline:
                         break
                 else:
                     self.engine.notify_frame_position(playback.frame_pos)
-                    display = self.engine.process_frame(frame)
+                    display = self.engine.process_frame(
+                        frame,
+                        frame_index=None if is_live else playback.frame_pos,
+                    )
                     if playback.mode == ViewMode.PLAYING and not is_live:
                         frame_info = self._frame_label(playback.frame_pos, total)
                         playback.frame_pos += 1

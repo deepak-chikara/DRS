@@ -25,6 +25,11 @@ class DRSState:
     pitch_counter: int = 0
     lbw_detected: bool = False
     pad_detected: bool = False
+    pad_sighted: bool = False
+    pad_box: tuple[int, int, int, int] | None = None
+    bat_box: tuple[int, int, int, int] | None = None
+    corridor_fits_pad: bool = False
+    contact_kind: str = ""  # pad | bat | review | ""
     last_motion_class: str = "Motion"
     bat_leg: int = 10000
     ball: BallState = field(default_factory=BallState)
@@ -63,6 +68,11 @@ class DRSState:
         self.pitch_counter = 0
         self.lbw_detected = False
         self.pad_detected = False
+        self.pad_sighted = False
+        self.pad_box = None
+        self.bat_box = None
+        self.corridor_fits_pad = False
+        self.contact_kind = ""
         self.last_motion_class = "Motion"
         self.bat_leg = 10000
         self.verdict = ""

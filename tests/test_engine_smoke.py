@@ -29,7 +29,10 @@ def test_engine_processes_frames():
                 break
             out = engine.process_frame(frame)
             assert out is not None
-            assert out.shape == frame.shape
+            if max(frame.shape[:2]) > 1920:
+                assert max(out.shape[:2]) == 1920
+            else:
+                assert out.shape == frame.shape
             pb.frame_pos += 1
         engine.close()
     else:

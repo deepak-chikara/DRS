@@ -99,9 +99,9 @@ class SettingsDialog(QDialog):
         self._buffer.setValue(config.ring_buffer_seconds)
         clip_form.addRow("Ring buffer (s)", self._buffer)
 
-        ai_box = QGroupBox("AI Advisory (Ollama)")
+        ai_box = QGroupBox("AI Advisory")
         ai_form = QFormLayout(ai_box)
-        self._ai_enabled = QCheckBox("Enable AI Review panel and Ollama advisory")
+        self._ai_enabled = QCheckBox("Enable AI Review panel")
         self._ai_enabled.setChecked(config.ai_enabled)
         ai_form.addRow(self._ai_enabled)
         self._ai_live = QCheckBox("Analyze automatically during playback")
@@ -118,7 +118,10 @@ class SettingsDialog(QDialog):
         self._ollama_model.setPlaceholderText("llama3.2")
         ai_form.addRow("Ollama model", self._ollama_model)
 
-        self._ai_hint = QLabel("Requires Ollama: ollama pull llama3.2")
+        self._ai_hint = QLabel(
+            "Uses Grok when XAI_API_KEY is set. If the Grok key is missing, Ollama is used "
+            "(ollama pull llama3.2)."
+        )
         self._ai_hint.setWordWrap(True)
         self._ai_hint.setStyleSheet("color: #666;")
 
